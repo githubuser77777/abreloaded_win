@@ -102,6 +102,8 @@ u64 call(u64 fn, std::initializer_list<u64> args);
 u64 call_n(u64 fn, const u64* args, int n, u64 sp_override = 0);
 // Call with float/double args in V registers (vals in order); returns X0.
 u64 call_fp(u64 fn, std::initializer_list<u64> xargs, std::initializer_list<double> dargs);
+// Raw V-register arguments (low 64 bits each); returns X0 and the low 64 bits of V0.
+u64 call_vec(u64 fn, std::initializer_list<u64> xargs, std::initializer_list<u64> vbits, u64* v0_out);
 
 // Guest code that must abandon the current thread (pthread_exit).
 void exit_thread(u64 retval);

@@ -257,7 +257,9 @@ Prefs& prefs(const std::string& name) {
                 while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
                 size_t a = l.find('\t'), b = l.find('\t', a + 1);
                 if (a != 1 || b == std::string::npos) continue;
-                p.kv[unesc(l.substr(2, b - 2))] = {l[0], unesc(l.substr(b + 1))};
+                std::string key = unesc(l.substr(2, b - 2));
+                if (key.empty()) continue;  // written by older builds whose Uri.encode returned ""
+                p.kv[key] = {l[0], unesc(l.substr(b + 1))};
             }
             std::fclose(f);
         }
@@ -726,6 +728,33 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
         return ret_obj(box(t, a[0]));
     }
     if (name == "parseInt" || name == "parseLong") return ret_int(std::atoll(arg_str(0).c_str()));
+    if (is("android/net/Uri") && m->is_static && (name == "encode" || name == "decode")) {
+        // android.net.Uri.encode: percent-encode UTF-8 bytes except unreserved characters
+        // (plus any in the optional "allow" argument). Unity's PlayerPrefs uses it for keys.
+        std::string in = arg_str(0), allow = a.size() > 1 ? arg_str(1) : std::string(), out;
+        if (name == "encode") {
+            for (unsigned char c : in) {
+                if (std::isalnum(c) || std::strchr("_-!.~'()*", c) || (c && allow.find(static_cast<char>(c)) != std::string::npos)) {
+                    out.push_back(static_cast<char>(c));
+                } else {
+                    char b[4];
+                    std::snprintf(b, sizeof b, "%%%02X", c);
+                    out += b;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < in.size(); i++) {
+                if (in[i] == '%' && i + 2 < in.size() && std::isxdigit(static_cast<u8>(in[i + 1])) &&
+                    std::isxdigit(static_cast<u8>(in[i + 2]))) {
+                    out.push_back(static_cast<char>(std::strtol(in.substr(i + 1, 2).c_str(), nullptr, 16)));
+                    i += 2;
+                } else {
+                    out.push_back(in[i]);
+                }
+            }
+        }
+        return ret_obj(new_str(out));
+    }
     if (name == "getClass") return ret_obj(find_class(rcls));
     if (o && o->kind == JObj::Class && name == "getName") {
         std::string n = o->s;
@@ -1076,6 +1105,10 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     }
 
     // ---- Configuration / misc services ----------------------------------------------------------------
+    if (is("FmodAndroidAudioManager")) {
+        if (name == "getInstance") return ret_obj(new_obj("org/fmod/FmodAndroidAudioManager"));
+        if (name == "isBuiltinSpeakerDevice") return ret_int(0);
+    }
     if (is("android/media/AudioManager") || is("SystemService:audio")) {
         if (name == "getProperty") {
             std::string k = arg_str(0);

@@ -15,6 +15,8 @@
 #include <SDL_vulkan.h>
 
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <exception>
@@ -23,6 +25,8 @@
 #include <vector>
 
 namespace abr {
+void set_audio_dump(const std::string& path);
+extern std::string g_icall_filter;
 std::vector<elf::Module*>& loaded_modules();
 std::wstring widen(const std::string& s);
 s64 clock_now_ns(int clock);
@@ -39,11 +43,13 @@ struct Options {
     std::string gfx = "vulkan";
     int width = 1280, height = 720;
     bool hidden = false;   // test runs: do not show the window
-    struct Tap {
+    bool selftest = false;  // check the import bridge's AAPCS64 float/int marshalling
+    struct Touch {
         u64 frame;
+        int action;  // 0 down, 1 up, 2 move
         float x, y;
     };
-    std::vector<Tap> taps;  // scripted touches for automated tests
+    std::vector<Touch> script;  // scripted touches for automated tests
     int dump_after = 0;    // seconds; log every guest thread's location, then exit
     bool fullscreen = false;
 };
@@ -133,9 +139,25 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a.rfind("--stop-after=", 0) == 0) o.stop_after = a.substr(13);
         else if (a.rfind("--gfx=", 0) == 0) o.gfx = a.substr(6);
         else if (a == "--hidden") o.hidden = true;
+        else if (a == "--selftest") o.selftest = true;
+        else if (a.rfind("--trace-icall=", 0) == 0) g_icall_filter = a.substr(14);
+        else if (a.rfind("--audio-dump=", 0) == 0) set_audio_dump(a.substr(13));
         else if (a.rfind("--tap=", 0) == 0) {
-            Options::Tap t{};
-            if (std::sscanf(a.c_str() + 6, "%llu:%f:%f", &t.frame, &t.x, &t.y) == 3) o.taps.push_back(t);
+            unsigned long long f;
+            float x, y;
+            if (std::sscanf(a.c_str() + 6, "%llu:%f:%f", &f, &x, &y) == 3) {
+                o.script.push_back({f, 0, x, y});
+                o.script.push_back({f + 1, 1, x, y});
+            }
+        } else if (a.rfind("--drag=", 0) == 0) {
+            unsigned long long f;
+            float x1, y1, x2, y2;
+            if (std::sscanf(a.c_str() + 7, "%llu:%f:%f:%f:%f", &f, &x1, &y1, &x2, &y2) == 5) {
+                o.script.push_back({f, 0, x1, y1});
+                for (int i = 1; i <= 20; i++)
+                    o.script.push_back({f + i, 2, x1 + (x2 - x1) * i / 20, y1 + (y2 - y1) * i / 20});
+                o.script.push_back({f + 30, 1, x2, y2});
+            }
         }
         else if (a.rfind("--screenshot=", 0) == 0) {
             std::string list = a.substr(13);
@@ -170,7 +192,10 @@ void usage() {
                  "                         mmap,syscall,prop,missing,looper,verbose,all\n"
                  "  --stop-after=STAGE     load | init | jnionload | lifecycle | frames:N\n"
                  "  --hidden               do not show the window (automated tests)\n"
+                 "  --audio-dump=FILE      also write the mixed audio output to FILE (raw PCM)\n"
+                 "  --trace-icall=SUBSTR   log Unity internal calls whose name contains SUBSTR\n"
                  "  --tap=FRAME:X:Y        scripted tap at surface pixel X,Y once FRAME frames were presented\n"
+                 "  --drag=FRAME:X1:Y1:X2:Y2  scripted drag over 30 frames (e.g. pull the slingshot)\n"
                  "  --screenshot=N[,M...]  save presented frames N, M as BMPs in the data dir (Vulkan)\n"
                  "  --dump-after=SECONDS   log every guest thread's location after SECONDS, then exit\n");
 }
@@ -240,6 +265,46 @@ void patch_debugger_wait() {
     } else {
         logf("[boot] debugger-wait bypass skipped: unexpected words %08x %08x\n", site[0], site[1]);
     }
+}
+
+// Calls bridged imports exactly as AArch64 code would and checks the results.
+int run_selftest() {
+    cpu::GuestThread* t = cpu::make_thread(1u << 20);
+    cpu::bind_current(t);
+    int failures = 0;
+    auto f32 = [](float v) { return static_cast<u64>(std::bit_cast<u32>(v)); };
+    auto f64 = [](double v) { return std::bit_cast<u64>(v); };
+    auto check = [&](const char* what, double got, double want) {
+        bool ok = std::fabs(got - want) <= 1e-4 * std::max(1.0, std::fabs(want));
+        logf("[selftest] %-28s got %-14.6g want %-14.6g %s\n", what, got, want, ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+    };
+    u64 v0;
+    cpu::call_vec(imports::resolve("powf"), {}, {f32(2.0f), f32(10.0f)}, &v0);
+    check("powf(2,10)", std::bit_cast<float>(static_cast<u32>(v0)), 1024.0);
+    cpu::call_vec(imports::resolve("pow"), {}, {f64(2.0), f64(0.5)}, &v0);
+    check("pow(2,0.5)", std::bit_cast<double>(v0), std::sqrt(2.0));
+    cpu::call_vec(imports::resolve("ldexpf"), {4}, {f32(1.5f)}, &v0);
+    check("ldexpf(1.5,4)", std::bit_cast<float>(static_cast<u32>(v0)), 24.0);
+    cpu::call_vec(imports::resolve("fmodf"), {}, {f32(7.5f), f32(2.0f)}, &v0);
+    check("fmodf(7.5,2)", std::bit_cast<float>(static_cast<u32>(v0)), 1.5);
+    cpu::call_vec(imports::resolve("log10f"), {}, {f32(1000.0f)}, &v0);
+    check("log10f(1000)", std::bit_cast<float>(static_cast<u32>(v0)), 3.0);
+    cpu::call_vec(imports::resolve("expf"), {}, {f32(1.0f)}, &v0);
+    check("expf(1)", std::bit_cast<float>(static_cast<u32>(v0)), std::exp(1.0));
+    float s = 0, c = 0;
+    cpu::call_vec(imports::resolve("sincosf"), {gaddr(&s), gaddr(&c)}, {f32(0.5f)}, &v0);
+    check("sincosf(0.5).sin", s, std::sin(0.5));
+    check("sincosf(0.5).cos", c, std::cos(0.5));
+    char buf[64];
+    u64 fmt = gaddr("%d %.3f %s %lld");
+    u64 str = gaddr("ok");
+    cpu::call_vec(imports::resolve("snprintf"), {gaddr(buf), sizeof buf, fmt, 42, str, static_cast<u64>(-5)}, {f64(3.14159)}, &v0);
+    bool fmt_ok = std::strcmp(buf, "42 3.142 ok -5") == 0;
+    logf("[selftest] %-28s got '%s' %s\n", "snprintf varargs", buf, fmt_ok ? "ok" : "FAIL");
+    if (!fmt_ok) failures++;
+    logf("[selftest] %d failure(s)\n", failures);
+    return failures ? 1 : 0;
 }
 
 bool stop_here(const Options& o, const char* stage) {
@@ -337,19 +402,16 @@ void run_game() {
     if (opt.stop_after.rfind("frames:", 0) == 0) stop_frames = std::atoll(opt.stop_after.c_str() + 7);
     u64 calls = 0;
     s64 t0 = clock_now_ns(1), last_report = t0;
-    size_t next_tap = 0;
-    int tap_phase = 0;
+    size_t next_touch = 0;
     while (!g_quit.load()) {
-        if (next_tap < opt.taps.size() && gfx::g_frames.load() >= opt.taps[next_tap].frame && inject) {
-            const auto& t = opt.taps[next_tap];
+        while (next_touch < opt.script.size() && gfx::g_frames.load() >= opt.script[next_touch].frame && inject) {
+            const auto& t = opt.script[next_touch++];
             jni::Pointer p{0, t.x, t.y};
-            cpu::call(inject, {env, player, jni::motion_event(tap_phase == 0 ? 0 : 1, 0, &p, 1, clock_now_ns(1)), 0});
-            logf("[input] scripted tap %s at %.0f,%.0f (frame %llu)\n", tap_phase == 0 ? "down" : "up", t.x, t.y,
-                 (unsigned long long)gfx::g_frames.load());
-            if (++tap_phase == 2) {
-                tap_phase = 0;
-                next_tap++;
-            }
+            cpu::call(inject, {env, player, jni::motion_event(t.action, 0, &p, 1, clock_now_ns(1)), 0});
+            if (t.action != 2)
+                logf("[input] scripted touch %s at %.0f,%.0f (frame %llu)\n", t.action == 0 ? "down" : "up", t.x, t.y,
+                     (unsigned long long)gfx::g_frames.load());
+            break;  // at most one scripted event per rendered frame
         }
         std::vector<InputEvent> events;
         {
@@ -433,6 +495,7 @@ int main(int argc, char** argv) {
     paths::init(opt.game_dir, opt.data_dir, kExpectedPackage);
     imports::register_all();
     jni::init();
+    if (opt.selftest) return run_selftest();
 
     // ---- M1: map + relocate --------------------------------------------------------------
     elf::Module* libmain = load_module(lib_dir, "libmain.so", true);
@@ -449,7 +512,7 @@ int main(int argc, char** argv) {
     // ---- window + graphics (must exist before Unity's EGL/Vulkan calls) ----------------------
     const bool use_vulkan = opt.gfx != "gles";
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, file_exists("libGLESv2.dll") ? "1" : "0");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) fatal("SDL_Init: %s", SDL_GetError());
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO) != 0) fatal("SDL_Init: %s", SDL_GetError());
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
@@ -516,7 +579,9 @@ int main(int argc, char** argv) {
                     android::g_height = h;
                     in.kind = InputEvent::Resize;
                     push_input(in);
-                } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                } else if ((e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) &&
+                           !opt.hidden) {
+                    logf("[window] focus %s\n", e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ? "gained" : "lost");
                     in.kind = InputEvent::Focus;
                     in.action = e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED;
                     push_input(in);

@@ -511,6 +511,16 @@ u64 call_fp(u64 fn, std::initializer_list<u64> xargs, std::initializer_list<doub
     return call_n(fn, xargs.begin(), static_cast<int>(xargs.size()));
 }
 
+u64 call_vec(u64 fn, std::initializer_list<u64> xargs, std::initializer_list<u64> vbits, u64* v0_out) {
+    GuestThread* t = self();
+    Ctx& c = get_ctx(t, t->depth);
+    int i = 0;
+    for (u64 v : vbits) c.jit->SetVector(i++, {v, 0});
+    u64 r = call_n(fn, xargs.begin(), static_cast<int>(xargs.size()));
+    if (v0_out) *v0_out = c.jit->GetVectors()[0][0];
+    return r;
+}
+
 void exit_thread(u64 retval) {
     GuestThread* t = self();
     t->retval = retval;

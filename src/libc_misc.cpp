@@ -20,6 +20,9 @@ namespace abr {
 s64 futex_syscall(u64 uaddr, int op, u32 val, u64 timeout, u64 uaddr2, u32 val3);
 s64 clock_now_ns(int clock);
 int paths_cpu_count();
+u64 aaudio_fallback(const std::string& name);
+extern std::string g_icall_filter;
+u64 wrap_add_internal_call(u64 real);
 
 std::vector<elf::Module*>& loaded_modules() {
     static std::vector<elf::Module*> mods;
@@ -427,6 +430,8 @@ u64 g_dlsym(u64 handle, u64 sym) {
     if (!r && !module_of_handle(handle))
         for (elf::Module* m : loaded_modules())
             if ((r = m->lookup(s))) break;
+    if (!r) r = aaudio_fallback(s);
+    if (r && s == "il2cpp_add_internal_call" && !g_icall_filter.empty()) r = wrap_add_internal_call(r);
     if (!r) {
         tl_dlerror = "undefined symbol: " + s;
         tl_dlerror_set = true;
