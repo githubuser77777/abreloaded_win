@@ -39,6 +39,11 @@ struct Options {
     std::string gfx = "vulkan";
     int width = 1280, height = 720;
     bool hidden = false;   // test runs: do not show the window
+    struct Tap {
+        u64 frame;
+        float x, y;
+    };
+    std::vector<Tap> taps;  // scripted touches for automated tests
     int dump_after = 0;    // seconds; log every guest thread's location, then exit
     bool fullscreen = false;
 };
@@ -128,6 +133,19 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a.rfind("--stop-after=", 0) == 0) o.stop_after = a.substr(13);
         else if (a.rfind("--gfx=", 0) == 0) o.gfx = a.substr(6);
         else if (a == "--hidden") o.hidden = true;
+        else if (a.rfind("--tap=", 0) == 0) {
+            Options::Tap t{};
+            if (std::sscanf(a.c_str() + 6, "%llu:%f:%f", &t.frame, &t.x, &t.y) == 3) o.taps.push_back(t);
+        }
+        else if (a.rfind("--screenshot=", 0) == 0) {
+            std::string list = a.substr(13);
+            for (size_t pos = 0; pos <= list.size();) {
+                size_t end = list.find(',', pos);
+                if (end == std::string::npos) end = list.size();
+                if (end > pos) vk::g_screenshot_frames.push_back(std::strtoull(list.substr(pos, end - pos).c_str(), nullptr, 10));
+                pos = end + 1;
+            }
+        }
         else if (a.rfind("--dump-after=", 0) == 0) o.dump_after = std::atoi(a.c_str() + 13);
         else if (a == "--width") o.width = std::atoi(next().c_str());
         else if (a == "--height") o.height = std::atoi(next().c_str());
@@ -152,6 +170,8 @@ void usage() {
                  "                         mmap,syscall,prop,missing,looper,verbose,all\n"
                  "  --stop-after=STAGE     load | init | jnionload | lifecycle | frames:N\n"
                  "  --hidden               do not show the window (automated tests)\n"
+                 "  --tap=FRAME:X:Y        scripted tap at surface pixel X,Y once FRAME frames were presented\n"
+                 "  --screenshot=N[,M...]  save presented frames N, M as BMPs in the data dir (Vulkan)\n"
                  "  --dump-after=SECONDS   log every guest thread's location after SECONDS, then exit\n");
 }
 
@@ -317,7 +337,20 @@ void run_game() {
     if (opt.stop_after.rfind("frames:", 0) == 0) stop_frames = std::atoll(opt.stop_after.c_str() + 7);
     u64 calls = 0;
     s64 t0 = clock_now_ns(1), last_report = t0;
+    size_t next_tap = 0;
+    int tap_phase = 0;
     while (!g_quit.load()) {
+        if (next_tap < opt.taps.size() && gfx::g_frames.load() >= opt.taps[next_tap].frame && inject) {
+            const auto& t = opt.taps[next_tap];
+            jni::Pointer p{0, t.x, t.y};
+            cpu::call(inject, {env, player, jni::motion_event(tap_phase == 0 ? 0 : 1, 0, &p, 1, clock_now_ns(1)), 0});
+            logf("[input] scripted tap %s at %.0f,%.0f (frame %llu)\n", tap_phase == 0 ? "down" : "up", t.x, t.y,
+                 (unsigned long long)gfx::g_frames.load());
+            if (++tap_phase == 2) {
+                tap_phase = 0;
+                next_tap++;
+            }
+        }
         std::vector<InputEvent> events;
         {
             std::lock_guard lk(g_input_mutex);
@@ -378,6 +411,7 @@ int main(int argc, char** argv) {
     if (opt.data_dir.empty()) opt.data_dir = default_data_dir();
     CreateDirectoryW(widen(opt.data_dir).c_str(), nullptr);
     log_open(opt.data_dir + "\\debug.log");
+    vk::g_screenshot_dir = opt.data_dir;
     SetUnhandledExceptionFilter(&crash_filter);
     std::set_terminate(&on_terminate);
     std::signal(SIGABRT, &on_sigabrt);

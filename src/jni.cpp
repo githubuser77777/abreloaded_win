@@ -292,6 +292,7 @@ struct Motion {
 };
 std::map<u64, Motion> g_motion;  // keyed by event object
 std::mutex g_motion_mutex;
+u64 g_motion_ring[64];           // reusable event objects handed to nativeInjectEvent
 
 // =============================================================================
 // Method dispatch
@@ -1110,6 +1111,19 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     }
 
     // ---- input ---------------------------------------------------------------------------------------
+    if (is("android/view/MotionEvent") && name == "obtain" && m->is_static && m->parsed.args.size() == 1) {
+        std::lock_guard lk(g_motion_mutex);
+        auto it = g_motion.find(a[0].i);
+        if (it == g_motion.end()) return ret_obj(a[0].i);
+        u64 copy = new_obj("android/view/MotionEvent");
+        g_motion[copy] = it->second;
+        return ret_obj(copy);
+    }
+    if (is("android/view/MotionEvent") && name == "recycle") {
+        std::lock_guard lk(g_motion_mutex);
+        if (std::count(std::begin(g_motion_ring), std::end(g_motion_ring), self) == 0) g_motion.erase(self);
+        return {};
+    }
     if (o && is("android/view/MotionEvent")) {
         std::lock_guard lk(g_motion_mutex);
         auto it = g_motion.find(self);
@@ -1760,10 +1774,9 @@ void dump_registered_natives() {
 
 u64 motion_event(int action, int index, const Pointer* ptrs, int count, s64 t) {
     // Reuse a small ring of event objects to avoid unbounded growth.
-    static u64 ring[64];
     static int next = 0;
     std::lock_guard lk(g_motion_mutex);
-    u64& h = ring[next++ % 64];
+    u64& h = g_motion_ring[next++ % 64];
     if (!h) h = new_obj("android/view/MotionEvent");
     g_motion[h] = Motion{action, index, std::vector<Pointer>(ptrs, ptrs + count), t};
     return h;

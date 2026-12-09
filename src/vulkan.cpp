@@ -18,6 +18,7 @@
 #include <SDL_vulkan.h>
 
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -192,13 +193,6 @@ VkResult VKAPI_CALL g_create_android_surface(VkInstance inst, const void*, const
     return r;
 }
 
-VkResult VKAPI_CALL g_queue_present(VkQueue q, const VkPresentInfoKHR* info) {
-    static auto fn = host<PFN_vkQueuePresentKHR>("vkQueuePresentKHR");
-    VkResult r = fn(q, info);
-    gfx::g_frames++;
-    return r;
-}
-
 VkResult VKAPI_CALL g_debug_unsupported(VkInstance, const void*, const VkAllocationCallbacks*, void* out) {
     if (out) *static_cast<u64*>(out) = 0;
     return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -208,10 +202,212 @@ void VKAPI_CALL g_debug_destroy(VkInstance, u64, const VkAllocationCallbacks*) {
 bool is_manual(const char* n) {
     static const char* manual[] = {"vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
                                    "vkCreateInstance", "vkCreateAndroidSurfaceKHR", "vkQueuePresentKHR",
-                                   "vkGetInstanceProcAddr", "vkGetDeviceProcAddr"};
+                                   "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkCreateDevice",
+                                   "vkGetDeviceQueue", "vkCreateSwapchainKHR", "vkGetSwapchainImagesKHR"};
     for (const char* m : manual)
         if (std::strcmp(m, n) == 0) return true;
     return false;
+}
+
+// ---- screenshot support (--screenshot=FRAME) -----------------------------------------
+std::mutex g_sc_mutex;
+VkDevice g_device = VK_NULL_HANDLE;
+VkPhysicalDevice g_phys = VK_NULL_HANDLE;
+std::map<VkQueue, uint32_t> g_queue_family;
+struct SwapInfo {
+    VkFormat format;
+    VkExtent2D extent;
+    std::vector<VkImage> images;
+};
+std::map<VkSwapchainKHR, SwapInfo> g_swapchains;
+
+VkResult VKAPI_CALL g_create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks*, VkDevice* out) {
+    VkResult r = host<PFN_vkCreateDevice>("vkCreateDevice")(pd, ci, nullptr, out);
+    if (r == VK_SUCCESS) {
+        std::lock_guard lk(g_sc_mutex);
+        g_device = *out;
+        g_phys = pd;
+        VkPhysicalDeviceProperties props;
+        host<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(pd, &props);
+        logf("[vk] vkCreateDevice on '%s' (%u device extensions)\n", props.deviceName, ci->enabledExtensionCount);
+    }
+    return r;
+}
+void VKAPI_CALL g_get_device_queue(VkDevice d, uint32_t family, uint32_t index, VkQueue* q) {
+    host<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(d, family, index, q);
+    std::lock_guard lk(g_sc_mutex);
+    g_queue_family[*q] = family;
+}
+VkResult VKAPI_CALL g_create_swapchain(VkDevice d, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*, VkSwapchainKHR* out) {
+    VkSwapchainCreateInfoKHR c = *ci;
+    c.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkResult r = host<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(d, &c, nullptr, out);
+    if (r != VK_SUCCESS) {
+        c.imageUsage = ci->imageUsage;
+        r = host<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(d, &c, nullptr, out);
+    }
+    logf("[vk] vkCreateSwapchainKHR %ux%u format %d images>=%u present mode %d -> %d\n", ci->imageExtent.width,
+         ci->imageExtent.height, ci->imageFormat, ci->minImageCount, ci->presentMode, r);
+    if (r == VK_SUCCESS) {
+        std::lock_guard lk(g_sc_mutex);
+        g_swapchains[*out] = {ci->imageFormat, ci->imageExtent, {}};
+    }
+    return r;
+}
+VkResult VKAPI_CALL g_get_swapchain_images(VkDevice d, VkSwapchainKHR sc, uint32_t* count, VkImage* images) {
+    VkResult r = host<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")(d, sc, count, images);
+    if (images && (r == VK_SUCCESS || r == VK_INCOMPLETE)) {
+        std::lock_guard lk(g_sc_mutex);
+        g_swapchains[sc].images.assign(images, images + *count);
+    }
+    return r;
+}
+
+void write_bmp(const std::string& path, const u8* px, u32 w, u32 h, bool bgr) {
+    FILE* f = _wfopen(std::wstring(path.begin(), path.end()).c_str(), L"wb");
+    if (!f) return;
+    u32 row = w * 3, pad = (4 - row % 4) % 4, size = 54 + (row + pad) * h;
+    u8 hdr[54] = {'B', 'M'};
+    std::memcpy(hdr + 2, &size, 4);
+    u32 off = 54, dib = 40, planes_bpp = 1 | (24 << 16);
+    std::memcpy(hdr + 10, &off, 4);
+    std::memcpy(hdr + 14, &dib, 4);
+    std::memcpy(hdr + 18, &w, 4);
+    std::memcpy(hdr + 22, &h, 4);
+    std::memcpy(hdr + 26, &planes_bpp, 4);
+    std::fwrite(hdr, 1, 54, f);
+    std::vector<u8> line(row + pad, 0);
+    for (u32 y = 0; y < h; y++) {
+        const u8* src = px + static_cast<size_t>(h - 1 - y) * w * 4;
+        for (u32 x = 0; x < w; x++) {
+            line[x * 3 + 0] = src[x * 4 + (bgr ? 0 : 2)];
+            line[x * 3 + 1] = src[x * 4 + 1];
+            line[x * 3 + 2] = src[x * 4 + (bgr ? 2 : 0)];
+        }
+        std::fwrite(line.data(), 1, line.size(), f);
+    }
+    std::fclose(f);
+}
+
+// Copy the image about to be presented into a BMP. Returns the semaphore the present
+// must wait on instead of the application's (or VK_NULL_HANDLE on failure).
+VkSemaphore capture(VkQueue q, const VkPresentInfoKHR* info, const std::string& path) {
+    std::lock_guard lk(g_sc_mutex);
+    auto sit = g_swapchains.find(info->pSwapchains[0]);
+    auto qit = g_queue_family.find(q);
+    if (sit == g_swapchains.end() || qit == g_queue_family.end() || sit->second.images.empty()) return VK_NULL_HANDLE;
+    const SwapInfo& sw = sit->second;
+    VkImage img = sw.images[info->pImageIndices[0]];
+    VkDevice d = g_device;
+    u32 w = sw.extent.width, h = sw.extent.height;
+    VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf;
+    host<PFN_vkCreateBuffer>("vkCreateBuffer")(d, &bci, nullptr, &buf);
+    VkMemoryRequirements req;
+    host<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(d, buf, &req);
+    VkPhysicalDeviceMemoryProperties mp;
+    host<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(g_phys, &mp);
+    uint32_t type = 0;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        auto want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) {
+            type = i;
+            break;
+        }
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    VkDeviceMemory mem;
+    host<PFN_vkAllocateMemory>("vkAllocateMemory")(d, &mai, nullptr, &mem);
+    host<PFN_vkBindBufferMemory>("vkBindBufferMemory")(d, buf, mem, 0);
+
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.queueFamilyIndex = qit->second;
+    VkCommandPool pool;
+    host<PFN_vkCreateCommandPool>("vkCreateCommandPool")(d, &pci, nullptr, &pool);
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cb;
+    host<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(d, &cai, &cb);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    host<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    auto barrier = host<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {w, h, 1};
+    host<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &region);
+    std::swap(b.oldLayout, b.newLayout);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    host<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore done;
+    host<PFN_vkCreateSemaphore>("vkCreateSemaphore")(d, &sci, nullptr, &done);
+    std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = info->waitSemaphoreCount;
+    si.pWaitSemaphores = info->pWaitSemaphores;
+    si.pWaitDstStageMask = stages.data();
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &done;
+    host<PFN_vkQueueSubmit>("vkQueueSubmit")(q, 1, &si, VK_NULL_HANDLE);
+    host<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(q);
+    void* px = nullptr;
+    host<PFN_vkMapMemory>("vkMapMemory")(d, mem, 0, bytes, 0, &px);
+    bool bgr = sw.format == VK_FORMAT_B8G8R8A8_UNORM || sw.format == VK_FORMAT_B8G8R8A8_SRGB;
+    write_bmp(path, static_cast<u8*>(px), w, h, bgr);
+    host<PFN_vkUnmapMemory>("vkUnmapMemory")(d, mem);
+    host<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(d, pool, nullptr);
+    host<PFN_vkDestroyBuffer>("vkDestroyBuffer")(d, buf, nullptr);
+    host<PFN_vkFreeMemory>("vkFreeMemory")(d, mem, nullptr);
+    logf("[vk] screenshot %ux%u written to %s\n", w, h, path.c_str());
+    return done;
+}
+
+}  // namespace
+
+std::vector<u64> g_screenshot_frames;
+std::string g_screenshot_dir;
+
+namespace {
+
+VkResult VKAPI_CALL g_queue_present_capture(VkQueue q, const VkPresentInfoKHR* info) {
+    static auto fn = host<PFN_vkQueuePresentKHR>("vkQueuePresentKHR");
+    u64 frame = gfx::g_frames.load() + 1;
+    VkPresentInfoKHR pi = *info;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    for (u64 f : g_screenshot_frames) {
+        if (f == frame && info->swapchainCount > 0) {
+            sem = capture(q, info, g_screenshot_dir + "\\screenshot_" + std::to_string(frame) + ".bmp");
+            if (sem) {
+                pi.waitSemaphoreCount = 1;
+                pi.pWaitSemaphores = &sem;
+            }
+        }
+    }
+    VkResult r = fn(q, &pi);
+    gfx::g_frames++;
+    return r;
 }
 
 u64 g_get_instance_proc(VkInstance, u64 pname) {
@@ -257,7 +453,6 @@ void register_vulkan() {
     imports::add("vkEnumerateDeviceExtensionProperties", &abi::bridge<&g_enum_device_ext>);
     imports::add("vkCreateInstance", &abi::bridge<&g_create_instance>);
     imports::add("vkCreateAndroidSurfaceKHR", &abi::bridge<&g_create_android_surface>);
-    imports::add("vkQueuePresentKHR", &abi::bridge<&g_queue_present>);
     imports::add("vkGetInstanceProcAddr", &abi::bridge<&g_get_instance_proc>);
     imports::add("vkGetDeviceProcAddr", &abi::bridge<&g_get_device_proc>);
     imports::add("vkCreateDebugUtilsMessengerEXT", &abi::bridge<&g_debug_unsupported>);
@@ -271,6 +466,12 @@ void register_vulkan() {
     }
 #include "vk_funcs.inc"
 #undef VKF
+    // Hooks registered after the generated table so they replace those entries.
+    imports::add("vkQueuePresentKHR", &abi::bridge<&g_queue_present_capture>);
+    imports::add("vkCreateDevice", &abi::bridge<&g_create_device>);
+    imports::add("vkGetDeviceQueue", &abi::bridge<&g_get_device_queue>);
+    imports::add("vkCreateSwapchainKHR", &abi::bridge<&g_create_swapchain>);
+    imports::add("vkGetSwapchainImagesKHR", &abi::bridge<&g_get_swapchain_images>);
 }
 
 }  // namespace abr
