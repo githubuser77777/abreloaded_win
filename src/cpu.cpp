@@ -425,7 +425,15 @@ void make_main(GuestThread* t) {
     g_threads[t->tid] = t;
 }
 
-void bind_current(GuestThread* t) { tl_thread = t; }
+void bind_current(GuestThread* t) {
+    tl_thread = t;
+    if (t && !t->prof_handle) {
+        HANDLE h = nullptr;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+        t->prof_handle = h;
+    }
+}
 
 void unregister_thread(GuestThread* t) {
     std::lock_guard lk(g_threads_mutex);

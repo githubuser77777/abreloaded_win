@@ -26,6 +26,8 @@
 
 namespace abr {
 void set_audio_dump(const std::string& path);
+void start_profiler(int window_seconds);
+void install_astc_hook(u64 unity_base);
 extern std::string g_icall_filter;
 std::vector<elf::Module*>& loaded_modules();
 std::wstring widen(const std::string& s);
@@ -169,6 +171,8 @@ bool parse_args(int argc, char** argv, Options& o) {
             }
         }
         else if (a.rfind("--dump-after=", 0) == 0) o.dump_after = std::atoi(a.c_str() + 13);
+        else if (a == "--profile") start_profiler(10);
+        else if (a.rfind("--profile=", 0) == 0) start_profiler(std::max(1, std::atoi(a.c_str() + 10)));
         else if (a == "--width") o.width = std::atoi(next().c_str());
         else if (a == "--height") o.height = std::atoi(next().c_str());
         else if (a == "--fullscreen") o.fullscreen = true;
@@ -363,6 +367,7 @@ void run_game() {
 
     // ---- M4: JNI_OnLoad -----------------------------------------------------------------------
     patch_debugger_wait();
+    install_astc_hook(g_unity->base);
     // Android's Java UI thread owns a native looper before Unity loads.
     if (u64 prep = imports::resolve("ALooper_prepare")) cpu::call(prep, {0});
     if (u64 onload = g_unity->lookup("JNI_OnLoad")) {

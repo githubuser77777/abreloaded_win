@@ -1,0 +1,128 @@
+// --profile: sampling profiler for performance work. A host thread periodically
+// suspends every guest thread, records its host RIP and attributes it to JIT code
+// (anything outside a loaded image), a symbol in this executable, or a system
+// module. A report is logged for every window of samples.
+#include "common.h"
+#include "cpu.h"
+
+#include <windows.h>
+#include <dbghelp.h>
+#include <timeapi.h>
+
+#include <algorithm>
+#include <map>
+#include <thread>
+#include <vector>
+
+namespace abr {
+
+namespace {
+
+struct Sample {
+    u64 rip;
+    int tid;
+};
+
+std::string symbolize(u64 rip) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(rip), &mod))
+        return "[JIT code]";
+    char mod_path[MAX_PATH] = {};
+    GetModuleFileNameA(mod, mod_path, MAX_PATH);
+    const char* base = std::strrchr(mod_path, '\\');
+    std::string m = base ? base + 1 : mod_path;
+    alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256];
+    auto* si = reinterpret_cast<SYMBOL_INFO*>(buf);
+    si->SizeOfStruct = sizeof(SYMBOL_INFO);
+    si->MaxNameLen = 255;
+    DWORD64 disp = 0;
+    if (SymFromAddr(GetCurrentProcess(), rip, &disp, si)) return m + "!" + si->Name;
+    return m;
+}
+
+bool is_wait(const std::string& s) {
+    static const char* waits[] = {"NtWaitFor", "NtDelayExecution", "ZwWaitFor", "NtRemoveIoCompletion",
+                                  "WaitOnAddress", "NtAlertThreadByThreadId", "RtlSleepConditionVariable",
+                                  "NtUserMsgWaitForMultipleObjects", "NtSignalAndWaitForSingleObject",
+                                  "NtWaitForAlertByThreadId", "SleepConditionVariable"};
+    for (const char* w : waits)
+        if (s.find(w) != std::string::npos) return true;
+    return false;
+}
+
+void report(std::vector<Sample>& samples, int window, int period_ms) {
+    std::map<u64, std::string> sym_cache;
+    std::map<std::string, int> by_fn;
+    std::map<int, std::pair<int, int>> by_thread;  // tid -> (busy, total)
+    int busy = 0, jit = 0;
+    for (auto& s : samples) {
+        auto it = sym_cache.find(s.rip);
+        if (it == sym_cache.end()) it = sym_cache.emplace(s.rip, symbolize(s.rip)).first;
+        const std::string& name = it->second;
+        auto& th = by_thread[s.tid];
+        th.second++;
+        if (is_wait(name)) continue;
+        th.first++;
+        busy++;
+        if (name == "[JIT code]") jit++;
+        by_fn[name]++;
+    }
+    logf("[profile] window %d: %zu samples (%d ms period), %d busy, %.1f%% of busy in JIT code\n", window,
+         samples.size(), period_ms, busy, busy ? 100.0 * jit / busy : 0.0);
+    std::vector<std::pair<int, std::string>> top;
+    for (auto& [n, c] : by_fn) top.push_back({c, n});
+    std::sort(top.rbegin(), top.rend());
+    for (size_t i = 0; i < top.size() && i < 25; i++)
+        logf("[profile]   %5.1f%%  %s\n", busy ? 100.0 * top[i].first / busy : 0.0, top[i].second.c_str());
+    std::vector<std::pair<int, int>> threads;
+    for (auto& [tid, c] : by_thread) threads.push_back({c.first, tid});
+    std::sort(threads.rbegin(), threads.rend());
+    std::string line;
+    for (size_t i = 0; i < threads.size() && i < 10; i++) {
+        cpu::GuestThread* t = cpu::find_thread(threads[i].second);
+        char b[96];
+        std::snprintf(b, sizeof b, " %s(%d):%d", t ? t->name : "?", threads[i].second, threads[i].first);
+        line += b;
+    }
+    logf("[profile]   busy samples per thread:%s\n", line.c_str());
+}
+
+}  // namespace
+
+void start_profiler(int window_seconds) {
+    std::thread([window_seconds] {
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+        constexpr int kPeriodMs = 2;
+        timeBeginPeriod(1);
+        std::vector<Sample> samples;
+        std::vector<std::pair<int, HANDLE>> threads;
+        ULONGLONG window_start = GetTickCount64();
+        int window = 0;
+        for (;;) {
+            threads.clear();
+            cpu::for_each_thread(
+                [](cpu::GuestThread* t, void* u) {
+                    if (t->prof_handle) static_cast<std::vector<std::pair<int, HANDLE>>*>(u)->push_back({t->tid, t->prof_handle});
+                },
+                &threads);
+            for (auto& [tid, h] : threads) {
+                if (SuspendThread(h) == static_cast<DWORD>(-1)) continue;
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                bool ok = GetThreadContext(h, &ctx);
+                ResumeThread(h);
+                if (ok) samples.push_back({ctx.Rip, tid});  // allocate only after resuming
+            }
+            Sleep(kPeriodMs);
+            if (GetTickCount64() - window_start >= static_cast<ULONGLONG>(window_seconds) * 1000) {
+                report(samples, window++, kPeriodMs);
+                samples.clear();
+                window_start = GetTickCount64();
+            }
+        }
+    }).detach();
+}
+
+}  // namespace abr

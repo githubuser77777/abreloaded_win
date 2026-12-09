@@ -557,7 +557,13 @@ s64 do_futex(u64 uaddr, int op, u32 val, u64 timeout, u64, u32) {
         if (*vu32(uaddr) != val) return -G_EAGAIN;
         s64 rel = -1;
         if (timeout) rel = cmd == 0 ? ts_ns(timeout) : abs_to_rel(timeout, realtime ? 0 : 1);
+        s64 t0 = trace_enabled("futex") ? now_ns(1) : 0;
         int r = cpu::wait_u32(vu32(uaddr), val, rel, true);
+        if (t0 && now_ns(1) - t0 > 500000000) {
+            logf("[futex] tid %d waited %.2f s on %llx (timeout %lld ms, result %d)\n", cpu::self()->tid,
+                 (now_ns(1) - t0) / 1e9, (unsigned long long)uaddr, (long long)(rel / 1000000), r);
+            cpu::dump_current("long futex wait");
+        }
         if (r == -110) return -G_ETIMEDOUT;
         if (r == -4) return -G_EINTR;
         return 0;

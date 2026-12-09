@@ -117,6 +117,21 @@ foreach(hdr IN ITEMS KHR/khrplatform.h EGL/egl.h EGL/eglplatform.h EGL/eglext.h)
   abr_fetch_header("${ABR_EGL_REG}" "${hdr}")
 endforeach()
 
+# ---- astc-encoder (host decoding of the game's ASTC textures) ----------------
+# The RTX/desktop Vulkan drivers have no ASTC support, so Unity decompresses every
+# ASTC texture with its embedded astcenc on the CPU. src/astc.cpp redirects that to a
+# native build of the same library.
+set(ASTCENC_ISA_AVX2 ON CACHE BOOL "" FORCE)
+set(ASTCENC_DECOMPRESSOR ON CACHE BOOL "" FORCE)
+set(ASTCENC_CLI OFF CACHE BOOL "" FORCE)
+set(ASTCENC_SHAREDLIB OFF CACHE BOOL "" FORCE)
+set(ASTCENC_UNITTEST OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(astcenc
+  GIT_REPOSITORY https://github.com/ARM-software/astc-encoder.git
+  GIT_TAG 0affb51aaf0e0de3a8b038fa32487d59754a1eed # 5.7.1
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(astcenc)
+
 # ---- wrapper ---------------------------------------------------------------
 file(GLOB ABR_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 add_executable(abreloaded_win ${ABR_SOURCES})
@@ -125,7 +140,7 @@ target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_S
 target_compile_definitions(abreloaded_win PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi
-  mfplat mfreadwrite mfuuid ole32)
+  mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static)
 if(MSVC)
   target_compile_options(abreloaded_win PRIVATE /W3 /utf-8 /permissive- /Zc:preprocessor /bigobj)
   target_link_options(abreloaded_win PRIVATE /STACK:16777216)

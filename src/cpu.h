@@ -73,6 +73,7 @@ struct GuestThread {
     std::atomic<int> joinable_state{0};  // 0 running, 1 finished
     bool detached = false;
     void* host_handle = nullptr;
+    void* prof_handle = nullptr;  // duplicated handle of the bound host thread (profiler)
     std::atomic<bool> exiting{false};
     u64 attr_stack_size = 0;
 };
