@@ -15,6 +15,7 @@
 #include <SDL.h>
 #include <SDL_vulkan.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -49,8 +50,9 @@ struct Options {
     bool selftest = false;  // check the import bridge's AAPCS64 float/int marshalling
     struct Touch {
         u64 frame;
-        int action;  // 0 down, 1 up, 2 move
+        int action;  // 0 down, 1 up, 2 move, 3 wheel
         float x, y;
+        float wheel = 0;
     };
     std::vector<Touch> script;  // scripted touches for automated tests
     int dump_after = 0;    // seconds; log every guest thread's location, then exit
@@ -153,6 +155,10 @@ bool parse_args(int argc, char** argv, Options& o) {
                 o.script.push_back({f, 0, x, y});
                 o.script.push_back({f + 1, 1, x, y});
             }
+        } else if (a.rfind("--wheel=", 0) == 0) {
+            unsigned long long f;
+            float x, y, n;
+            if (std::sscanf(a.c_str() + 8, "%llu:%f:%f:%f", &f, &x, &y, &n) == 4) o.script.push_back({f, 3, x, y, n});
         } else if (a.rfind("--drag=", 0) == 0) {
             unsigned long long f;
             float x1, y1, x2, y2;
@@ -207,6 +213,7 @@ void usage() {
                  "  --trace-icall=SUBSTR   log Unity internal calls whose name contains SUBSTR\n"
                  "  --tap=FRAME:X:Y        scripted tap at surface pixel X,Y once FRAME frames were presented\n"
                  "  --drag=FRAME:X1:Y1:X2:Y2  scripted drag over 30 frames (e.g. pull the slingshot)\n"
+                 "  --wheel=FRAME:X:Y:N    scripted mouse wheel (N notches, + zooms in) at X,Y\n"
                  "  --screenshot=N[,M...]  save presented frames N, M as BMPs in the data dir (Vulkan)\n"
                  "  --fps=N|0|game         frame-rate cap (default 60; 0 = uncapped; game = the game's own setting)\n"
                  "  --no-vsync             present immediately instead of waiting for the monitor's refresh\n"
@@ -333,9 +340,10 @@ bool stop_here(const Options& o, const char* stage) {
 
 // ---- game thread ---------------------------------------------------------------------------
 struct InputEvent {
-    enum Kind { Touch, Key, Resize, Focus } kind = Touch;
+    enum Kind { Touch, Key, Resize, Focus, Wheel } kind = Touch;
     int action = 0;
     float x = 0, y = 0;
+    float wheel = 0;  // notches; positive = away from the user (zoom in)
     int keycode = 0;
 };
 std::mutex g_input_mutex;
@@ -347,6 +355,76 @@ void push_input(const InputEvent& e) {
     std::lock_guard lk(g_input_mutex);
     g_input.push_back(e);
 }
+
+// Mouse wheel -> two-finger pinch around the cursor (the game zooms on pinch). The fingers
+// move one step per rendered frame so Unity sees a continuous gesture, and lift once the
+// wheel has been idle for a few frames.
+class PinchGesture {
+public:
+    using Send = void (*)(int action, int index, const jni::Pointer* ptrs, int count, void* user);
+
+    bool active() const { return active_; }
+
+    void wheel(float notches, float cx, float cy, Send send, void* user) {
+        const float w = static_cast<float>(android::g_width.load());
+        if (!active_) {
+            cx_ = cx;
+            cy_ = cy;
+            dist_ = notches > 0 ? 0.15f * w : 0.6f * w;
+            target_ = dist_;
+            active_ = true;
+            jni::Pointer p[2];
+            fingers(p);
+            send(0, 0, p, 1, user);  // ACTION_DOWN, first finger
+            send(5, 1, p, 2, user);  // ACTION_POINTER_DOWN, second finger
+        }
+        target_ = std::clamp(target_ * std::pow(1.3f, notches), 0.05f * w, 0.95f * w);
+        idle_ = 0;
+    }
+
+    // One step per frame; returns after sending at most one event.
+    void frame(Send send, void* user) {
+        if (!active_) return;
+        jni::Pointer p[2];
+        if (std::fabs(target_ - dist_) > 0.5f) {
+            float step = (target_ - dist_) * 0.35f;
+            if (std::fabs(step) < 3.0f) step = std::copysign(std::min(3.0f, std::fabs(target_ - dist_)), step);
+            dist_ += step;
+            fingers(p);
+            send(2, 0, p, 2, user);  // ACTION_MOVE
+            return;
+        }
+        if (++idle_ < 6) return;
+        fingers(p);
+        send(6, 1, p, 2, user);  // ACTION_POINTER_UP, second finger
+        send(1, 0, p, 1, user);  // ACTION_UP
+        active_ = false;
+    }
+
+    // Lift both fingers immediately (e.g. the user starts a real touch).
+    void cancel(Send send, void* user) {
+        if (!active_) return;
+        jni::Pointer p[2];
+        fingers(p);
+        send(6, 1, p, 2, user);
+        send(1, 0, p, 1, user);
+        active_ = false;
+    }
+
+private:
+    void fingers(jni::Pointer* p) const {
+        const float w = static_cast<float>(android::g_width.load()), h = static_cast<float>(android::g_height.load());
+        float half = dist_ / 2;
+        float cx = std::clamp(cx_, half + 2, std::max(half + 2, w - half - 2));
+        float cy = std::clamp(cy_, 2.0f, h - 2);
+        p[0] = {0, cx - half, cy};
+        p[1] = {1, cx + half, cy};
+    }
+
+    bool active_ = false;
+    float cx_ = 0, cy_ = 0, dist_ = 0, target_ = 0;
+    int idle_ = 0;
+};
 
 struct GameSetup {
     Options opt;
@@ -420,9 +498,26 @@ void run_game() {
     s64 render_total_ns = 0, render_max_ns = 0;
     s64 t0 = clock_now_ns(1), last_report = t0;
     size_t next_touch = 0;
+    PinchGesture pinch;
+    struct SendCtx {
+        u64 inject, env, player;
+    } send_ctx{inject, env, player};
+    auto send = [](int action, int index, const jni::Pointer* ptrs, int count, void* user) {
+        auto* s = static_cast<SendCtx*>(user);
+        if (s->inject)
+            cpu::call(s->inject, {s->env, s->player, jni::motion_event(action, index, ptrs, count, clock_now_ns(1)), 0});
+    };
+    bool touch_down = false;
     while (!g_quit.load()) {
         while (next_touch < opt.script.size() && gfx::g_frames.load() >= opt.script[next_touch].frame && inject) {
             const auto& t = opt.script[next_touch++];
+            if (t.action == 3) {
+                logf("[input] scripted wheel %+.0f at %.0f,%.0f (frame %llu)\n", t.wheel, t.x, t.y,
+                     (unsigned long long)gfx::g_frames.load());
+                pinch.wheel(t.wheel, t.x, t.y, send, &send_ctx);
+                break;
+            }
+            pinch.cancel(send, &send_ctx);
             jni::Pointer p{0, t.x, t.y};
             cpu::call(inject, {env, player, jni::motion_event(t.action, 0, &p, 1, clock_now_ns(1)), 0});
             if (t.action != 2)
@@ -438,10 +533,15 @@ void run_game() {
         for (const InputEvent& in : events) {
             switch (in.kind) {
             case InputEvent::Touch: {
+                if (in.action == 0) pinch.cancel(send, &send_ctx);
+                touch_down = in.action != 1;
                 jni::Pointer p{0, in.x, in.y};
                 if (inject) cpu::call(inject, {env, player, jni::motion_event(in.action, 0, &p, 1, clock_now_ns(1)), 0});
                 break;
             }
+            case InputEvent::Wheel:
+                if (!touch_down) pinch.wheel(in.wheel, in.x, in.y, send, &send_ctx);
+                break;
             case InputEvent::Key:
                 if (inject) cpu::call(inject, {env, player, jni::key_event(in.action, in.keycode), 0});
                 break;
@@ -453,6 +553,7 @@ void run_game() {
                 break;
             }
         }
+        pinch.frame(send, &send_ctx);
         s64 now = clock_now_ns(1);
         android::pump_choreographer(now);
         android::pump_main_looper();
@@ -633,6 +734,19 @@ int main(int argc, char** argv) {
                 SDL_GetWindowSize(win, &ww, &wh);
                 in.x = static_cast<float>(wx) * android::g_width / std::max(ww, 1);
                 in.y = static_cast<float>(wy) * android::g_height / std::max(wh, 1);
+                push_input(in);
+                break;
+            }
+            case SDL_MOUSEWHEEL: {
+                float notches = e.wheel.preciseY;
+                if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) notches = -notches;
+                if (notches == 0) break;
+                int ww, wh;
+                SDL_GetWindowSize(win, &ww, &wh);
+                in.kind = InputEvent::Wheel;
+                in.wheel = notches;
+                in.x = static_cast<float>(e.wheel.mouseX) * android::g_width / std::max(ww, 1);
+                in.y = static_cast<float>(e.wheel.mouseY) * android::g_height / std::max(wh, 1);
                 push_input(in);
                 break;
             }

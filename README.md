@@ -62,6 +62,7 @@ APK repack sites. The wrapper never loads it and warns when it is present.
 | Input | Action |
 | --- | --- |
 | Left mouse button | Touch (tap, drag the slingshot) |
+| Mouse wheel | Zoom in/out (sent as a two-finger pinch around the cursor) |
 | Esc | Android Back |
 
 ### Useful options
@@ -80,6 +81,7 @@ APK repack sites. The wrapper never loads it and warns when it is present.
 --screenshot=N[,M]       save presented frames as BMP files in the data dir
 --tap=FRAME:X:Y          scripted tap once FRAME frames were presented
 --drag=FRAME:X1:Y1:X2:Y2 scripted drag (e.g. the slingshot) starting at FRAME
+--wheel=FRAME:X:Y:N      scripted mouse wheel, N notches (positive zooms in)
 --audio-dump=FILE        also write the mixed output (f32 stereo) to FILE
 --trace-icall=SUBSTR[,…] log Unity internal calls whose name contains SUBSTR
 --profile[=SECONDS]      sampling profile of all guest threads, logged per window
