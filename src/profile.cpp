@@ -10,13 +10,40 @@
 #include <timeapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 namespace abr {
 
 namespace {
+
+// JIT block map filled through dynarmic's perf-map hook (windows/patches/dynarmic_perf_map.cpp).
+struct JitBlock {
+    uintptr_t end;
+    u64 guest_pc;      // 0 for dynarmic's own helper routines
+    std::string name;  // helper name when guest_pc == 0
+};
+std::mutex g_blocks_mutex;
+std::map<uintptr_t, JitBlock> g_blocks;
+
+void on_jit_block(const void* start, const void* end, const char* name, size_t len) {
+    std::string n(name, len);
+    u64 pc = 0;
+    if (n.rfind("a64_", 0) == 0) pc = std::strtoull(n.c_str() + 4, nullptr, 16);
+    std::lock_guard lk(g_blocks_mutex);
+    g_blocks[reinterpret_cast<uintptr_t>(start)] = {reinterpret_cast<uintptr_t>(end), pc, pc ? std::string() : n};
+}
+
+const JitBlock* find_block(u64 rip) {
+    auto it = g_blocks.upper_bound(static_cast<uintptr_t>(rip));
+    if (it == g_blocks.begin()) return nullptr;
+    --it;
+    return rip < it->second.end ? &it->second : nullptr;
+}
 
 struct Sample {
     u64 rip;
@@ -98,11 +125,33 @@ void report(std::vector<Sample>& samples, int window, int period_ms) {
         line += b;
     }
     logf("[profile]   busy samples per thread:%s\n", line.c_str());
+
+    // Hottest guest code (JIT samples mapped back to the ARM64 block they belong to).
+    std::map<u64, int> by_pc;
+    int unmapped = 0;
+    {
+        std::lock_guard lk(g_blocks_mutex);
+        for (auto& s : samples) {
+            if (sym_cache[s.rip] != "[JIT code]") continue;
+            const JitBlock* b = find_block(s.rip);
+            if (b && b->guest_pc) by_pc[b->guest_pc]++;
+            else unmapped++;
+        }
+    }
+    std::vector<std::pair<int, u64>> hot;
+    for (auto& [pc, c] : by_pc) hot.push_back({c, pc});
+    std::sort(hot.rbegin(), hot.rend());
+    for (size_t i = 0; i < hot.size() && i < 20; i++)
+        logf("[profile]   guest %5.1f%%  %s\n", jit ? 100.0 * hot[i].first / jit : 0.0, cpu::describe_addr(hot[i].second).c_str());
+    if (unmapped) logf("[profile]   guest %5.1f%%  (dispatcher/helpers)\n", jit ? 100.0 * unmapped / jit : 0.0);
 }
 
 }  // namespace
 
+extern "C" std::atomic<void (*)(const void*, const void*, const char*, size_t)> abr_perf_map_hook;
+
 void start_profiler(int window_seconds) {
+    abr_perf_map_hook = &on_jit_block;
     std::thread([window_seconds] {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
         SymInitialize(GetCurrentProcess(), nullptr, TRUE);

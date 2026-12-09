@@ -30,6 +30,7 @@ namespace abr {
 void set_audio_dump(const std::string& path);
 void start_profiler(int window_seconds);
 void install_astc_hook(u64 unity_base);
+void install_hotpath_hooks(u64 unity_base);
 namespace launcher {
 bool run(const std::string& data_dir, std::vector<std::string>& args);
 }
@@ -460,6 +461,7 @@ void run_game() {
     // ---- M4: JNI_OnLoad -----------------------------------------------------------------------
     patch_debugger_wait();
     install_astc_hook(g_unity->base);
+    install_hotpath_hooks(g_unity->base);
     // Android's Java UI thread owns a native looper before Unity loads.
     if (u64 prep = imports::resolve("ALooper_prepare")) cpu::call(prep, {0});
     if (u64 onload = g_unity->lookup("JNI_OnLoad")) {

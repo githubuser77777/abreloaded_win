@@ -73,6 +73,18 @@ FetchContent_Declare(dynarmic
                  externals/zycore externals/zydis
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(dynarmic)
+# Local adjustments to the fetched dynarmic sources (idempotent):
+#  * perf_map.cpp: forward JIT block registrations to a hook (used by --profile).
+#  * a64_interface.cpp: skip the IR VerificationPass, a consistency check that runs on every
+#    compiled block in release builds and only slows translation down.
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic_perf_map.cpp"
+  "${dynarmic_SOURCE_DIR}/src/dynarmic/backend/x64/perf_map.cpp" COPYONLY)
+set(_abr_a64if "${dynarmic_SOURCE_DIR}/src/dynarmic/backend/x64/a64_interface.cpp")
+file(READ "${_abr_a64if}" _abr_src)
+string(REPLACE "        Optimization::VerificationPass(ir_block);\n" "" _abr_patched "${_abr_src}")
+if(NOT _abr_patched STREQUAL _abr_src)
+  file(WRITE "${_abr_a64if}" "${_abr_patched}")
+endif()
 
 # ---- SDL2 (window, GLES context, input, audio) -----------------------------
 set(SDL_SHARED ON CACHE BOOL "" FORCE)
@@ -139,6 +151,20 @@ FetchContent_Declare(astcenc
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(astcenc)
 
+# ---- lz4 (native replacement for libunity's LZ4_decompress_safe, see src/hotpaths.cpp) ----
+FetchContent_Declare(lz4
+  GIT_REPOSITORY https://github.com/lz4/lz4.git
+  GIT_TAG ebb370ca83af193212df4dcbadcc5d87bc0de2f0 # v1.10.0
+  GIT_SHALLOW FALSE)
+FetchContent_GetProperties(lz4)
+if(NOT lz4_POPULATED)
+  FetchContent_Populate(lz4)
+endif()
+add_library(abr_lz4 STATIC "${lz4_SOURCE_DIR}/lib/lz4.c")
+target_include_directories(abr_lz4 PUBLIC "${lz4_SOURCE_DIR}/lib")
+
+
+
 # ---- wrapper ---------------------------------------------------------------
 file(GLOB ABR_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 add_executable(abreloaded_win ${ABR_SOURCES})
@@ -147,7 +173,7 @@ target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_S
 target_compile_definitions(abreloaded_win PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi
-  mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static comctl32 gdiplus dwmapi uxtheme)
+  mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static abr_lz4 comctl32 gdiplus dwmapi uxtheme)
 if(MSVC)
   target_compile_options(abreloaded_win PRIVATE /W3 /utf-8 /permissive- /Zc:preprocessor /bigobj)
   target_link_options(abreloaded_win PRIVATE /STACK:16777216

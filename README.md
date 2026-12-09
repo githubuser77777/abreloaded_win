@@ -107,11 +107,19 @@ APK repack sites. The wrapper never loads it and warns when it is present.
 * **Textures**: desktop Vulkan drivers have no ASTC support, so Unity decodes
   ASTC on the CPU. That decoder is redirected to a native AVX2 build of
   astc-encoder (`src/astc.cpp`) instead of running under emulation.
+* **Native hot paths** (`src/hotpaths.cpp`, found with `--profile`): libunity's
+  `LZ4_decompress_safe` (asset bundle blocks) runs on the official lz4 library,
+  and FMOD's IMA-ADPCM block decoder runs natively (cross-checked against the
+  game's own decoder on its first calls, falling back to it on any mismatch).
+  This also removed ~0.25 s hitches in levels when sounds were first decoded.
 * **JIT**: dynarmic runs with its "unsafe" floating-point/monitor optimizations
-  (as Yuzu-family emulators do; FMA stays fused) and is compiled with full
-  inlining.
+  (as Yuzu-family emulators do; FMA stays fused), is compiled with full
+  inlining, and skips its per-block IR verification pass. Dynarmic keeps one
+  code cache per JIT instance, so translated code is not shared between threads.
 * Measured on the test machine (fresh data dir, `--hidden`): first frame after
-  ~6.7 s (was ~7.5 s); title screen ready after ~16 s (was ~31 s).
+  ~5.5 s (was ~7.5 s); title screen ready after ~14.5 s (was ~31 s).
+* `--profile` attributes samples in JIT code to the guest ARM64 block they came
+  from (via a perf-map hook patched into dynarmic, `patches/`).
 
 ## Status
 
