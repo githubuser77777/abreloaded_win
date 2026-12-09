@@ -10,6 +10,8 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 
@@ -221,7 +223,17 @@ struct Settings {
     int fps = 1;  // index into kFps
     bool vsync = true;
     bool accurate = false;
+    bool dark = false;
 };
+
+// Windows' app theme (Settings > Personalization > Colors), used until the user picks one.
+bool system_prefers_dark() {
+    DWORD v = 1, n = sizeof v;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &n) != ERROR_SUCCESS)
+        return false;
+    return v == 0;
+}
 const struct {
     int w, h;
     const wchar_t* label;
@@ -250,6 +262,8 @@ Settings load_settings(const std::wstring& ini) {
                             static_cast<int>(std::size(kFps)) - 1);
     s.vsync = GetPrivateProfileIntW(L"launcher", L"VSync", 1, ini.c_str()) != 0;
     s.accurate = GetPrivateProfileIntW(L"launcher", L"AccurateCpu", 0, ini.c_str()) != 0;
+    int dark = static_cast<int>(GetPrivateProfileIntW(L"launcher", L"DarkMode", 2, ini.c_str()));
+    s.dark = dark == 2 ? system_prefers_dark() : dark != 0;
     return s;
 }
 
@@ -261,6 +275,7 @@ void save_settings(const std::wstring& ini, const Settings& s) {
     put(L"FrameRate", std::to_wstring(s.fps));
     put(L"VSync", s.vsync ? L"1" : L"0");
     put(L"AccurateCpu", s.accurate ? L"1" : L"0");
+    put(L"DarkMode", s.dark ? L"1" : L"0");
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());  // flush the profile cache
 }
 
@@ -270,11 +285,25 @@ bool is_game_dir(const std::wstring& d) {
 }
 
 // ---- window ---------------------------------------------------------------------------------
-enum : int { IdGameDir = 100, IdBrowse, IdResolution, IdFullscreen, IdFps, IdVsync, IdAccurate, IdStart };
+enum : int { IdGameDir = 100, IdBrowse, IdResolution, IdFullscreen, IdFps, IdVsync, IdAccurate, IdStart, IdTheme };
 
-constexpr int kClientW = 520, kClientH = 560, kHeaderH = 190, kMargin = 22;
-const COLORREF kBodyColor = RGB(255, 255, 255);
-const COLORREF kLabelColor = RGB(60, 66, 76);
+constexpr int kClientW = 520, kClientH = 596, kHeaderH = 190, kMargin = 22;
+
+struct Palette {
+    COLORREF body, label, muted, ok, err, field, field_text, toggle_off;
+};
+const Palette kLight{RGB(255, 255, 255), RGB(60, 66, 76),    RGB(120, 126, 136), RGB(46, 140, 54),
+                     RGB(196, 48, 48),   RGB(255, 255, 255), RGB(24, 24, 28),    RGB(196, 200, 206)};
+const Palette kDark{RGB(30, 32, 36),     RGB(226, 230, 236), RGB(150, 156, 166), RGB(104, 204, 112),
+                    RGB(240, 110, 110),  RGB(44, 47, 53),    RGB(236, 238, 242), RGB(84, 88, 96)};
+
+// Checkboxes are drawn without text (themed checkboxes ignore text colours); their
+// labels are painted by the window and clicking them toggles the box.
+struct CheckLabel {
+    HWND box;
+    int x, y;  // DIPs
+    const wchar_t* text;
+};
 
 struct State {
     Settings s;
@@ -282,12 +311,16 @@ struct State {
     std::unique_ptr<Gdiplus::Bitmap> bg, logo, icon;
     std::wstring art_for;  // game dir the artwork was loaded from
     HWND hwnd = nullptr, edit = nullptr, browse = nullptr, res = nullptr, full = nullptr, fps = nullptr, vsync = nullptr,
-         accurate = nullptr, start = nullptr;
+         accurate = nullptr, start = nullptr, theme = nullptr;
     HFONT font = nullptr, bold = nullptr, big = nullptr;
+    HBRUSH body_brush = nullptr, field_brush = nullptr;
+    std::vector<CheckLabel> labels;
     UINT dpi = 96;
     bool hover = false, started = false, valid = false;
 };
 State* g = nullptr;
+
+const Palette& pal() { return g->s.dark ? kDark : kLight; }
 
 int S(int v) { return MulDiv(v, static_cast<int>(g->dpi), 96); }
 
@@ -343,14 +376,42 @@ void layout() {
     place(g->edit, x, 232, w - 104, ch);
     place(g->browse, x + w - 96, 232, 96, ch);
     place(g->res, x, 312, 220, 300);
-    place(g->full, x + 240, 314, 200, 24);
+    place(g->full, x + 240, 316, 20, 20);
     place(g->fps, x, 376, 220, 300);
-    place(g->vsync, x + 240, 378, 200, 24);
-    place(g->accurate, x, 438, w, 24);
+    place(g->vsync, x + 240, 380, 20, 20);
+    place(g->accurate, x, 440, 20, 20);
+    g->labels = {{g->full, x + 264, 316, L"Fullscreen"},
+                 {g->vsync, x + 264, 380, L"VSync (no tearing)"},
+                 {g->accurate, x + 24, 440, L"Accurate CPU mode (slower, for troubleshooting)"}};
     SetWindowPos(g->start, nullptr, S(x), S(476), S(w), S(60), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(g->theme, nullptr, S(kClientW - kMargin - 132), S(552), S(132), S(30), SWP_NOZORDER | SWP_NOACTIVATE);
     RECT rc{0, 0, S(kClientW), S(kClientH)};
     AdjustWindowRectExForDpi(&rc, GetWindowLongW(g->hwnd, GWL_STYLE), FALSE, 0, g->dpi);
     SetWindowPos(g->hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+RECT label_rect(const CheckLabel& l) {
+    HDC dc = GetDC(g->hwnd);
+    HGDIOBJ old = SelectObject(dc, g->font);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, l.text, static_cast<int>(wcslen(l.text)), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(g->hwnd, dc);
+    return {S(l.x), S(l.y) + (S(20) - sz.cy) / 2, S(l.x) + sz.cx, S(l.y) + (S(20) + sz.cy) / 2};
+}
+
+void apply_theme() {
+    const bool dark = g->s.dark;
+    const Palette& p = pal();
+    if (g->body_brush) DeleteObject(g->body_brush), DeleteObject(g->field_brush);
+    g->body_brush = CreateSolidBrush(p.body);
+    g->field_brush = CreateSolidBrush(p.field);
+    BOOL dwm_dark = dark;
+    DwmSetWindowAttribute(g->hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dwm_dark, sizeof dwm_dark);
+    for (HWND h : {g->browse, g->full, g->vsync, g->accurate}) SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    for (HWND h : {g->edit, g->res, g->fps}) SetWindowTheme(h, dark ? L"DarkMode_CFD" : nullptr, nullptr);
+    SetWindowPos(g->hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RedrawWindow(g->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 void draw_header(Gdiplus::Graphics& gr, int w, int h) {
@@ -387,14 +448,13 @@ void draw_header(Gdiplus::Graphics& gr, int w, int h) {
 }
 
 void paint(HDC dc) {
+    const Palette& p = pal();
     RECT rc;
     GetClientRect(g->hwnd, &rc);
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
     HGDIOBJ old = SelectObject(mem, bmp);
-    HBRUSH body = CreateSolidBrush(kBodyColor);
-    FillRect(mem, &rc, body);
-    DeleteObject(body);
+    FillRect(mem, &rc, g->body_brush);
     {
         Gdiplus::Graphics gr(mem);
         draw_header(gr, rc.right, S(kHeaderH));
@@ -405,14 +465,63 @@ void paint(HDC dc) {
         SetTextColor(mem, c);
         TextOutW(mem, S(x), S(y), t, static_cast<int>(wcslen(t)));
     };
-    text(kMargin, 208, L"Game folder (extracted APK)", g->bold, kLabelColor);
-    if (g->s.game_dir.empty()) text(kMargin, 264, L"Choose the folder you extracted the APK to.", g->font, RGB(120, 126, 136));
-    else if (g->valid) text(kMargin, 264, L"\u2714 Game files found", g->font, RGB(46, 140, 54));
-    else text(kMargin, 264, L"\u2716 lib\\arm64-v8a\\libunity.so or assets\\bin\\Data not found here", g->font, RGB(196, 48, 48));
-    text(kMargin, 290, L"Window size", g->bold, kLabelColor);
-    text(kMargin, 354, L"Frame rate", g->bold, kLabelColor);
-    text(kMargin, 416, L"Emulation", g->bold, kLabelColor);
+    text(kMargin, 208, L"Game folder (extracted APK)", g->bold, p.label);
+    if (g->s.game_dir.empty()) text(kMargin, 264, L"Choose the folder you extracted the APK to.", g->font, p.muted);
+    else if (g->valid) text(kMargin, 264, L"\u2714 Game files found", g->font, p.ok);
+    else text(kMargin, 264, L"\u2716 lib\\arm64-v8a\\libunity.so or assets\\bin\\Data not found here", g->font, p.err);
+    text(kMargin, 290, L"Window size", g->bold, p.label);
+    text(kMargin, 354, L"Frame rate", g->bold, p.label);
+    text(kMargin, 416, L"Emulation", g->bold, p.label);
+    for (const CheckLabel& l : g->labels) {
+        RECT r = label_rect(l);
+        SelectObject(mem, g->font);
+        SetTextColor(mem, IsWindowEnabled(l.box) ? p.label : p.muted);
+        TextOutW(mem, r.left, r.top, l.text, static_cast<int>(wcslen(l.text)));
+    }
     BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+// Bottom-right "Dark mode" switch.
+void draw_theme_toggle(const DRAWITEMSTRUCT* di) {
+    using namespace Gdiplus;
+    const Palette& p = pal();
+    const RECT& r = di->rcItem;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HDC mem = CreateCompatibleDC(di->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(di->hDC, w, h);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    RECT all{0, 0, w, h};
+    FillRect(mem, &all, g->body_brush);
+    const int sw = S(36), sh = S(20), sx = w - sw - S(2), sy = (h - sh) / 2;
+    {
+        Graphics gr(mem);
+        gr.SetSmoothingMode(SmoothingModeAntiAlias);
+        GraphicsPath pill;
+        REAL d = static_cast<REAL>(sh);
+        pill.AddArc(static_cast<REAL>(sx), static_cast<REAL>(sy), d, d, 90, 180);
+        pill.AddArc(static_cast<REAL>(sx + sw) - d, static_cast<REAL>(sy), d, d, 270, 180);
+        pill.CloseFigure();
+        Color track = g->s.dark ? Color(255, 76, 140, 230) : Color(255, GetRValue(p.toggle_off), GetGValue(p.toggle_off), GetBValue(p.toggle_off));
+        SolidBrush tb(track);
+        gr.FillPath(&tb, &pill);
+        REAL k = d - S(6);
+        REAL kx = g->s.dark ? static_cast<REAL>(sx + sw - S(3)) - k : static_cast<REAL>(sx + S(3));
+        SolidBrush knob(Color(255, 255, 255, 255));
+        gr.FillEllipse(&knob, kx, static_cast<REAL>(sy + S(3)), k, k);
+    }
+    SetBkMode(mem, TRANSPARENT);
+    SelectObject(mem, g->font);
+    SetTextColor(mem, p.label);
+    RECT tr{0, 0, sx - S(8), h};
+    DrawTextW(mem, L"Dark mode", -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    if (di->itemState & ODS_FOCUS) {
+        RECT fr{0, 0, w, h};
+        DrawFocusRect(mem, &fr);
+    }
+    BitBlt(di->hDC, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -428,7 +537,8 @@ void draw_start(const DRAWITEMSTRUCT* di) {
     {
         Graphics gr(mem);
         gr.SetSmoothingMode(SmoothingModeAntiAlias);
-        SolidBrush bgb(Color(255, GetRValue(kBodyColor), GetGValue(kBodyColor), GetBValue(kBodyColor)));
+        const COLORREF body = pal().body;
+        SolidBrush bgb(Color(255, GetRValue(body), GetGValue(body), GetBValue(body)));
         gr.FillRectangle(&bgb, 0, 0, w, h);
         bool enabled = !(di->itemState & ODS_DISABLED), pressed = (di->itemState & ODS_SELECTED) != 0;
         Color top = !enabled ? Color(255, 182, 190, 182) : pressed ? Color(255, 62, 150, 34) : g->hover ? Color(255, 120, 214, 72) : Color(255, 98, 200, 56);
@@ -509,14 +619,51 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;
     case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
-        static HBRUSH body = CreateSolidBrush(kBodyColor);
-        SetBkColor(reinterpret_cast<HDC>(wp), kBodyColor);
-        return reinterpret_cast<LRESULT>(body);
+    case WM_CTLCOLORBTN:
+        SetTextColor(reinterpret_cast<HDC>(wp), pal().label);
+        SetBkColor(reinterpret_cast<HDC>(wp), pal().body);
+        return reinterpret_cast<LRESULT>(g->body_brush);
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        SetTextColor(reinterpret_cast<HDC>(wp), pal().field_text);
+        SetBkColor(reinterpret_cast<HDC>(wp), pal().field);
+        return reinterpret_cast<LRESULT>(g->field_brush);
+    case WM_LBUTTONDOWN: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        for (const CheckLabel& l : g->labels) {
+            RECT r = label_rect(l);
+            InflateRect(&r, S(2), S(3));
+            if (PtInRect(&r, pt) && IsWindowEnabled(l.box)) {
+                SendMessageW(l.box, BM_CLICK, 0, 0);
+                break;
+            }
+        }
+        return 0;
     }
+    case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(wp) == h) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(h, &pt);
+            for (const CheckLabel& l : g->labels) {
+                RECT r = label_rect(l);
+                if (PtInRect(&r, pt)) {
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+                    return TRUE;
+                }
+            }
+        } else if (reinterpret_cast<HWND>(wp) == g->theme) {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+            return TRUE;
+        }
+        break;
     case WM_DRAWITEM:
         if (wp == IdStart) {
             draw_start(reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+            return TRUE;
+        }
+        if (wp == IdTheme) {
+            draw_theme_toggle(reinterpret_cast<DRAWITEMSTRUCT*>(lp));
             return TRUE;
         }
         break;
@@ -526,6 +673,11 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (HIWORD(wp) == EN_CHANGE) update_state();
             break;
         case IdBrowse: browse(); break;
+        case IdTheme:
+            g->s.dark = !g->s.dark;
+            WritePrivateProfileStringW(L"launcher", L"DarkMode", g->s.dark ? L"1" : L"0", ini_path(g->data_dir).c_str());
+            apply_theme();
+            break;
         case IdFullscreen:
             g->s.fullscreen = Button_GetCheck(g->full) == BST_CHECKED;
             update_state();
@@ -604,11 +756,12 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
     st.edit = child(WC_EDITW, L"", WS_BORDER | ES_AUTOHSCROLL, IdGameDir);
     st.browse = child(WC_BUTTONW, L"Browse\u2026", BS_PUSHBUTTON, IdBrowse);
     st.res = child(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, IdResolution);
-    st.full = child(WC_BUTTONW, L"Fullscreen", BS_AUTOCHECKBOX, IdFullscreen);
+    st.full = child(WC_BUTTONW, L"", BS_AUTOCHECKBOX, IdFullscreen);
     st.fps = child(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, IdFps);
-    st.vsync = child(WC_BUTTONW, L"VSync (no tearing)", BS_AUTOCHECKBOX, IdVsync);
-    st.accurate = child(WC_BUTTONW, L"Accurate CPU mode (slower, for troubleshooting)", BS_AUTOCHECKBOX, IdAccurate);
+    st.vsync = child(WC_BUTTONW, L"", BS_AUTOCHECKBOX, IdVsync);
+    st.accurate = child(WC_BUTTONW, L"", BS_AUTOCHECKBOX, IdAccurate);
     st.start = child(WC_BUTTONW, L"START", BS_OWNERDRAW, IdStart);
+    st.theme = child(WC_BUTTONW, L"Dark mode", BS_OWNERDRAW, IdTheme);
     SetWindowSubclass(st.start, start_proc, 1, 0);
     for (auto& r : kResolutions) SendMessageW(st.res, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(r.label));
     for (auto& f : kFps) SendMessageW(st.fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f.label));
@@ -619,6 +772,7 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
     Button_SetCheck(st.accurate, st.s.accurate ? BST_CHECKED : BST_UNCHECKED);
     Edit_SetCueBannerText(st.edit, L"C:\\Games\\Angry-Birds-Reloaded");
     layout();
+    apply_theme();
     SetWindowTextW(st.edit, st.s.game_dir.c_str());  // triggers update_state()
     update_state();
 
@@ -656,6 +810,7 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
         if (s.accurate) args.push_back("--cpu-accurate");
     }
     if (st.font) DeleteObject(st.font), DeleteObject(st.bold), DeleteObject(st.big);
+    if (st.body_brush) DeleteObject(st.body_brush), DeleteObject(st.field_brush);
     st.bg.reset();
     st.logo.reset();
     st.icon.reset();
