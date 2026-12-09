@@ -42,7 +42,15 @@ The executable is `windows\build\abreloaded_win.exe` (with `SDL2.dll` beside it)
 
 ## Run
 
-Extract the APK (it is a zip archive) to a folder and point the wrapper at it:
+Extract the APK (it is a zip archive) to a folder. Double-click
+`windows\build\abreloaded_win.exe` (or start it without arguments) to open the
+launcher: pick the game folder once, choose the window size, frame rate, VSync and
+CPU mode, and press **START**. The choices are saved in
+`%LOCALAPPDATA%\abreloaded_win\launcher.ini`. The launcher's header artwork (the
+title-screen background and logo) is decoded at runtime from your own
+`data.unity3d`; nothing from the game is stored in this repository.
+
+Starting with arguments skips the launcher, e.g.:
 
 ```powershell
 windows\build\abreloaded_win.exe --game-dir C:\Games\Angry-Birds-Reloaded-v4.9.28163

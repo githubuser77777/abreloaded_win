@@ -147,10 +147,11 @@ target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_S
 target_compile_definitions(abreloaded_win PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi
-  mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static)
+  mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static comctl32 gdiplus)
 if(MSVC)
   target_compile_options(abreloaded_win PRIVATE /W3 /utf-8 /permissive- /Zc:preprocessor /bigobj)
-  target_link_options(abreloaded_win PRIVATE /STACK:16777216)
+  target_link_options(abreloaded_win PRIVATE /STACK:16777216
+    "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
 endif()
 add_custom_command(TARGET abreloaded_win POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:abreloaded_win>)

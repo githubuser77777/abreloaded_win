@@ -30,6 +30,9 @@ namespace abr {
 void set_audio_dump(const std::string& path);
 void start_profiler(int window_seconds);
 void install_astc_hook(u64 unity_base);
+namespace launcher {
+bool run(const std::string& data_dir, std::vector<std::string>& args);
+}
 extern std::string g_icall_filter;
 std::vector<elf::Module*>& loaded_modules();
 std::wstring widen(const std::string& s);
@@ -597,6 +600,18 @@ DWORD WINAPI game_thread(void*) {
 
 int main(int argc, char** argv) {
     Options opt;
+    // Started without arguments (e.g. double-clicked): show the launcher instead of the CLI.
+    std::vector<std::string> launcher_args;
+    std::vector<char*> launcher_argv;
+    if (argc == 1) {
+        DWORD procs[2];
+        if (GetConsoleProcessList(procs, 2) == 1) FreeConsole();  // console window opened just for us
+        if (!launcher::run(default_data_dir(), launcher_args)) return 0;
+        launcher_argv.push_back(argv[0]);
+        for (auto& a : launcher_args) launcher_argv.push_back(a.data());
+        argc = static_cast<int>(launcher_argv.size());
+        argv = launcher_argv.data();
+    }
     if (!parse_args(argc, argv, opt)) {
         usage();
         return 2;
