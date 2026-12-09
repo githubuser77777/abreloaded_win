@@ -3,8 +3,10 @@
 // matching ones are replaced by a forwarder that logs the arguments and calls
 // the original. A few icalls are also wrapped permanently to fix up arguments.
 #include "bionic.h"
+#include "android.h"
 #include "memory.h"
 
+#include <atomic>
 #include <bit>
 #include <mutex>
 
@@ -122,9 +124,33 @@ void set_url_fix(cpu::Regs& r, void* user) {
     if (span) mem::gfree(span);
 }
 
+// Application.targetFrameRate: replace the game's value with the --fps setting. On Android
+// values <= 0 mean the platform default of 30 fps, which the game uses in many scenes.
+struct FpsFix {
+    u64 fn;
+};
+void set_target_fps_fix(cpu::Regs& r, void* user) {
+    u64 fn = static_cast<FpsFix*>(user)->fn;
+    u64 x[8];
+    for (int i = 0; i < 8; i++) x[i] = r.x(i);
+    int forced = android::g_target_fps.load();
+    if (forced >= 0) {
+        s32 want = forced > 0 ? forced : static_cast<s32>(android::refresh_hz());
+        static std::atomic<int> logged{0};
+        if (static_cast<s32>(x[0]) != want && logged++ < 3)
+            logf("[fps] game requested targetFrameRate %d; using %d\n", static_cast<s32>(x[0]), want);
+        x[0] = static_cast<u64>(static_cast<u32>(want));
+    }
+    r.set_x(0, cpu::call_n(fn, x, 8));
+}
+
 void add_icall(cpu::Regs& r, void*) {
     std::string name = gstr(r.x(0));
     u64 fn = r.x(1);
+    if (name == "UnityEngine.Application::set_targetFrameRate") {
+        auto* f = new FpsFix{fn};
+        fn = cpu::svc_stub(cpu::register_svc("Application::set_targetFrameRate(fix)", &set_target_fps_fix, f));
+    }
     if (name == "UnityEngine.Video.VideoPlayer::set_url_Injected") {
         auto* f = new UrlFix{fn};
         fn = cpu::svc_stub(cpu::register_svc("VideoPlayer::set_url(fix)", &set_url_fix, f));

@@ -9,6 +9,7 @@
 #include "memory.h"
 
 #include <windows.h>
+#include <timeapi.h>
 
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
@@ -71,6 +72,7 @@ const NativeOffset kFallbackNatives[] = {
 };
 
 elf::Module* g_unity = nullptr;
+s64 g_start_ns = 0;  // process start (for load-time measurements)
 
 std::string describe(u64 addr) {
     for (elf::Module* m : loaded_modules())
@@ -173,6 +175,11 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a.rfind("--dump-after=", 0) == 0) o.dump_after = std::atoi(a.c_str() + 13);
         else if (a == "--profile") start_profiler(10);
         else if (a.rfind("--profile=", 0) == 0) start_profiler(std::max(1, std::atoi(a.c_str() + 10)));
+        else if (a.rfind("--fps=", 0) == 0) {
+            std::string v = a.substr(6);
+            android::g_target_fps = v == "game" ? -1 : (v == "unlimited" || v == "uncapped") ? 0 : std::max(0, std::atoi(v.c_str()));
+        } else if (a == "--no-vsync") android::g_no_vsync = true;
+        else if (a == "--cpu-accurate") cpu::g_accurate = true;
         else if (a == "--width") o.width = std::atoi(next().c_str());
         else if (a == "--height") o.height = std::atoi(next().c_str());
         else if (a == "--fullscreen") o.fullscreen = true;
@@ -201,6 +208,10 @@ void usage() {
                  "  --tap=FRAME:X:Y        scripted tap at surface pixel X,Y once FRAME frames were presented\n"
                  "  --drag=FRAME:X1:Y1:X2:Y2  scripted drag over 30 frames (e.g. pull the slingshot)\n"
                  "  --screenshot=N[,M...]  save presented frames N, M as BMPs in the data dir (Vulkan)\n"
+                 "  --fps=N|0|game         frame-rate cap (default 60; 0 = uncapped; game = the game's own setting)\n"
+                 "  --no-vsync             present immediately instead of waiting for the monitor's refresh\n"
+                 "  --cpu-accurate         disable the JIT's unsafe floating-point/monitor optimizations\n"
+                 "  --profile[=SECONDS]    log a sampling profile of guest threads every SECONDS (default 10)\n"
                  "  --dump-after=SECONDS   log every guest thread's location after SECONDS, then exit\n");
 }
 
@@ -405,7 +416,8 @@ void run_game() {
     // ---- M6: frame loop ------------------------------------------------------------------------
     s64 stop_frames = -1;
     if (opt.stop_after.rfind("frames:", 0) == 0) stop_frames = std::atoll(opt.stop_after.c_str() + 7);
-    u64 calls = 0;
+    u64 calls = 0, report_calls = 0, report_frames = 0;
+    s64 render_total_ns = 0, render_max_ns = 0;
     s64 t0 = clock_now_ns(1), last_report = t0;
     size_t next_touch = 0;
     while (!g_quit.load()) {
@@ -445,12 +457,25 @@ void run_game() {
         android::pump_choreographer(now);
         android::pump_main_looper();
         u64 keep = cpu::call(render, {env, player});
+        s64 render_ns = clock_now_ns(1) - now;
+        render_total_ns += render_ns;
+        render_max_ns = std::max(render_max_ns, render_ns);
+        if (render_ns > 250000000)
+            logf("[loop] frame %llu took %.0f ms (ends at %.1f s)\n", (unsigned long long)gfx::g_frames.load(),
+                 render_ns / 1e6, (clock_now_ns(1) - g_start_ns) / 1e9);
         calls++;
         if ((keep & 0xff) == 0 && calls < 5) logf("[loop] nativeRender returned false\n");
         if (now - last_report > 5000000000ll) {
-            logf("[loop] %llu nativeRender calls, %llu frames presented (%.1f s)\n", (unsigned long long)calls,
-                 (unsigned long long)gfx::g_frames.load(), (now - t0) / 1e9);
+            u64 frames = gfx::g_frames.load();
+            u64 n = calls - report_calls;
+            logf("[loop] %llu nativeRender calls, %llu frames presented (%.1f s), %.1f fps, render avg %.1f ms max %.1f ms\n",
+                 (unsigned long long)calls, (unsigned long long)frames, (now - t0) / 1e9,
+                 (frames - report_frames) * 1e9 / static_cast<double>(now - last_report),
+                 n ? render_total_ns / 1e6 / n : 0.0, render_max_ns / 1e6);
             last_report = now;
+            report_frames = frames;
+            report_calls = calls;
+            render_total_ns = render_max_ns = 0;
         }
         if (stop_frames >= 0 && static_cast<s64>(gfx::g_frames.load()) >= stop_frames) {
             logf("[boot] presented %llu frames after %.1f s; stopping as requested\n",
@@ -480,6 +505,8 @@ int main(int argc, char** argv) {
     log_open(opt.data_dir + "\\debug.log");
     vk::g_screenshot_dir = opt.data_dir;
     SetUnhandledExceptionFilter(&crash_filter);
+    g_start_ns = clock_now_ns(1);
+    timeBeginPeriod(1);  // 1 ms scheduler granularity for frame pacing and guest sleeps
     std::set_terminate(&on_terminate);
     std::signal(SIGABRT, &on_sigabrt);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);

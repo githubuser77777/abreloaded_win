@@ -69,8 +69,12 @@ APK repack sites. The wrapper never loads it and warns when it is present.
 ```text
 --width N --height N     window size (default 1280x720)
 --fullscreen             borderless fullscreen
+--fps=N                  frame-rate cap (default 60). --fps=0 = uncapped, --fps=game = the
+                         game's own setting (it asks for Android's default of 30 in places)
+--no-vsync               present immediately (tearing) instead of waiting for the monitor
+--cpu-accurate           turn off the JIT's unsafe floating-point/monitor optimizations
 --trace=a,b              extra logging: jni,natives,io,assets,dl,egl,vk,thread,signal,
-                         mmap,syscall,prop,missing,looper,media,audio,svc,verbose,all
+                         mmap,syscall,prop,missing,looper,media,audio,astc,futex,svc,verbose,all
 --stop-after=STAGE       load | init | jnionload | lifecycle | frames:N (bring-up checks)
 --hidden                 do not show the window (automated tests)
 --screenshot=N[,M]       save presented frames as BMP files in the data dir
@@ -78,9 +82,26 @@ APK repack sites. The wrapper never loads it and warns when it is present.
 --drag=FRAME:X1:Y1:X2:Y2 scripted drag (e.g. the slingshot) starting at FRAME
 --audio-dump=FILE        also write the mixed output (f32 stereo) to FILE
 --trace-icall=SUBSTR[,…] log Unity internal calls whose name contains SUBSTR
+--profile[=SECONDS]      sampling profile of all guest threads, logged per window
 --selftest               check the host<->guest call bridge and exit
 --dump-after=SECONDS     log every guest thread's location, then exit
 ```
+
+### Performance
+
+* **Frame rate**: 60 fps by default (the game itself requests Android's 30 fps
+  default in most scenes). With `--fps=0` the emulated display runs at 1 kHz and
+  frames are presented through Vulkan MAILBOX (or IMMEDIATE): roughly 300 fps on
+  the title screen of the test machine. Uncapped play is still limited by the
+  emulated CPU in busy levels.
+* **Textures**: desktop Vulkan drivers have no ASTC support, so Unity decodes
+  ASTC on the CPU. That decoder is redirected to a native AVX2 build of
+  astc-encoder (`src/astc.cpp`) instead of running under emulation.
+* **JIT**: dynarmic runs with its "unsafe" floating-point/monitor optimizations
+  (as Yuzu-family emulators do; FMA stays fused) and is compiled with full
+  inlining.
+* Measured on the test machine (fresh data dir, `--hidden`): first frame after
+  ~6.7 s (was ~7.5 s); title screen ready after ~16 s (was ~31 s).
 
 ## Status
 
@@ -89,8 +110,8 @@ Verified with 4.9.28163 on an RTX 5080 / Core Ultra 9 285K:
 * All four libraries load, relocate and run their initializers; `JNI_OnLoad`
   registers Unity's natives.
 * Unity and il2cpp boot, read `assets\bin\Data`, create a Vulkan device and
-  swapchain, and render the title screen and Legal Terms dialog about 30 s after
-  launch, then run at roughly 30 fps.
+  swapchain, and reach the title screen and Legal Terms dialog about 16 s after
+  launch; menus and levels run at 60 fps.
 * Mouse input works: accepting the terms loads the first level and its tutorial;
   a level can be played to completion. Settings and progress persist in the data dir.
 * **Audio**: FMOD's AAudio output runs on SDL2 audio (24 kHz stereo float).
@@ -105,8 +126,9 @@ Verified with 4.9.28163 on an RTX 5080 / Core Ultra 9 285K:
 
 Not done yet:
 
-* Performance tuning (boot time, JIT translation is per thread), keyboard text
-  input, multi-touch/gestures, and broader testing of gameplay and saves.
+* Further performance work (JIT translation is per guest thread and starts cold
+  on every launch), keyboard text input, multi-touch/gestures, and broader
+  testing of gameplay and saves.
 * Story cutscenes (`assets\Cutscenes`) use the same path as the tutorial videos
   but have not been reached in a test run yet.
 * The Apple GameKit/CloudKit plugins that the MetalBridge build references are

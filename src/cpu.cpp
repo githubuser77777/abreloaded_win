@@ -15,6 +15,8 @@
 namespace abr::cpu {
 
 namespace A64 = Dynarmic::A64;
+
+bool g_accurate = false;
 using Dynarmic::HaltReason;
 
 namespace {
@@ -310,6 +312,15 @@ Ctx& get_ctx(GuestThread* t, int depth) {
         cfg.cntfrq_el0 = static_cast<u32>(kCntFreq);
         cfg.define_unpredictable_behaviour = true;
         cfg.code_cache_size = c->depth == 0 ? (t->is_main ? 512ull << 20 : 64ull << 20) : 16ull << 20;
+        if (!g_accurate) {
+            // The usual "unsafe" set of Yuzu-family emulators. FMA stays fused (exact on FMA3 hosts),
+            // so game physics see the same arithmetic as on a phone.
+            cfg.unsafe_optimizations = true;
+            cfg.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
+            cfg.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN;
+            cfg.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
+            cfg.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+        }
         c->jit = std::make_unique<A64::Jit>(cfg);
         t->ctxs.push_back(std::move(c));
     }

@@ -608,7 +608,7 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
             JLooper* l = o->fields.count("looper") ? gptr<JLooper>(o->fields["looper"].i) : g_ui_looper;
             u64 cb = a[0].i;
             s64 delay_ns = name == "postFrameCallbackDelayed" && a.size() > 1 ? static_cast<s64>(a[1].i) * 1000000 : 0;
-            constexpr s64 kPeriod = 16666667;
+            const s64 kPeriod = android::vsync_period_ns();
             s64 now = clock_now_ns(1);
             s64 due = ((now + delay_ns) / kPeriod + 1) * kPeriod;
             std::lock_guard lk(l->m);
@@ -903,7 +903,7 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
         if (name == "getWidth" || name == "getPhysicalWidth") return ret_int(android::g_width);
         if (name == "getHeight" || name == "getPhysicalHeight") return ret_int(android::g_height);
         if (name == "getRotation" || name == "getDisplayId") return ret_int(0);
-        if (name == "getRefreshRate") return ret_f(60.0);
+        if (name == "getRefreshRate") return ret_f(android::refresh_hz());
         if (name == "getMode") return ret_obj(new_obj("android/view/Display$Mode"));
         if (name == "getSupportedModes") {
             u64 arr = new_oarray("android/view/Display$Mode", 1);
@@ -925,7 +925,7 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     if (is("Display$Mode")) {
         if (name == "getPhysicalWidth") return ret_int(android::g_width);
         if (name == "getPhysicalHeight") return ret_int(android::g_height);
-        if (name == "getRefreshRate") return ret_f(60.0);
+        if (name == "getRefreshRate") return ret_f(android::refresh_hz());
         if (name == "getModeId") return ret_int(1);
     }
 

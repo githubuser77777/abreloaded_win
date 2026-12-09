@@ -15,6 +15,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
 endif()
+if(MSVC)
+  # CMake's RelWithDebInfo uses /Ob1, which inlines almost nothing; dynarmic's compiler (tiny
+  # register-allocator and hash-map helpers) is markedly faster with full inlining.
+  foreach(lang C CXX)
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+  endforeach()
+endif()
 
 include(FetchContent)
 set(FETCHCONTENT_QUIET OFF)

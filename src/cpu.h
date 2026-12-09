@@ -80,6 +80,9 @@ struct GuestThread {
 
 void init();
 
+// Disable dynarmic's unsafe (accuracy-reducing) optimizations (--cpu-accurate).
+extern bool g_accurate;
+
 // Allocates a guest thread object (TLS initialized) for the calling host thread
 // if it does not have one yet. Host threads created by SDL etc. get one lazily.
 GuestThread* self();

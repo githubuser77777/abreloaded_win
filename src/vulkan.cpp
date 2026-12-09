@@ -6,6 +6,7 @@
 // the SDL window), guest allocation callbacks (dropped), and debug callback
 // extensions (hidden, since the driver would call guest code directly).
 #include "bionic.h"
+#include "android.h"
 #include "gfx.h"
 
 #include <windows.h>
@@ -17,6 +18,7 @@
 #include <SDL_syswm.h>
 #include <SDL_vulkan.h>
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -241,13 +243,29 @@ void VKAPI_CALL g_get_device_queue(VkDevice d, uint32_t family, uint32_t index, 
 VkResult VKAPI_CALL g_create_swapchain(VkDevice d, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*, VkSwapchainKHR* out) {
     VkSwapchainCreateInfoKHR c = *ci;
     c.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    // Uncapped frame rate presents through MAILBOX (no tearing) or IMMEDIATE; --no-vsync prefers
+    // IMMEDIATE. Otherwise keep the game's FIFO, which waits for the host display's vblank.
+    if (android::g_target_fps.load() == 0 || android::g_no_vsync.load()) {
+        auto modes_fn = host<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>("vkGetPhysicalDeviceSurfacePresentModesKHR");
+        uint32_t n = 0;
+        std::vector<VkPresentModeKHR> modes;
+        if (modes_fn && g_phys && modes_fn(g_phys, ci->surface, &n, nullptr) == VK_SUCCESS) {
+            modes.resize(n);
+            modes_fn(g_phys, ci->surface, &n, modes.data());
+        }
+        auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
+        VkPresentModeKHR first = android::g_no_vsync.load() ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
+        VkPresentModeKHR second = first == VK_PRESENT_MODE_MAILBOX_KHR ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
+        if (has(first)) c.presentMode = first;
+        else if (has(second)) c.presentMode = second;
+    }
     VkResult r = host<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(d, &c, nullptr, out);
     if (r != VK_SUCCESS) {
         c.imageUsage = ci->imageUsage;
         r = host<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(d, &c, nullptr, out);
     }
     logf("[vk] vkCreateSwapchainKHR %ux%u format %d images>=%u present mode %d -> %d\n", ci->imageExtent.width,
-         ci->imageExtent.height, ci->imageFormat, ci->minImageCount, ci->presentMode, r);
+         ci->imageExtent.height, ci->imageFormat, ci->minImageCount, c.presentMode, r);
     if (r == VK_SUCCESS) {
         std::lock_guard lk(g_sc_mutex);
         g_swapchains[*out] = {ci->imageFormat, ci->imageExtent, {}};

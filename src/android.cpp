@@ -21,6 +21,15 @@ s64 clock_now_ns(int clock);
 namespace android {
 
 std::atomic<int> g_width{1280}, g_height{720};
+std::atomic<int> g_target_fps{60};
+std::atomic<bool> g_no_vsync{false};
+
+double refresh_hz() {
+    int fps = g_target_fps.load();
+    if (fps == 0) return 1000.0;  // uncapped: let the pacing loop run as fast as frames complete
+    return fps > 0 ? fps : 60.0;
+}
+s64 vsync_period_ns() { return static_cast<s64>(1e9 / refresh_hz()); }
 
 namespace {
 
@@ -123,18 +132,20 @@ std::vector<FrameCb> g_frame_cbs;
 u8 g_choreographer_obj[16];
 std::once_flag g_vsync_once;
 
-// Fires queued frame callbacks at ~60 Hz, like the display's vsync on Android.
+// Fires queued frame callbacks at the emulated display refresh rate, like vsync on Android.
 void vsync_thread() {
     cpu::self();
     std::snprintf(cpu::self()->name, sizeof cpu::self()->name, "vsync");
-    const s64 period = 16666667;
-    s64 next = clock_now_ns(1) + period;
+    s64 next = clock_now_ns(1) + vsync_period_ns();
     for (;;) {
         s64 now = clock_now_ns(1);
         if (now < next) {
-            Sleep(static_cast<DWORD>(std::max<s64>((next - now) / 1000000, 1)));
+            s64 left = next - now;
+            if (left > 1500000) Sleep(static_cast<DWORD>(left / 1000000 - 1));
+            else SwitchToThread();
             continue;
         }
+        const s64 period = vsync_period_ns();
         next += period;
         if (next < now) next = now + period;
         std::vector<FrameCb> cbs;

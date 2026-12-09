@@ -42,7 +42,7 @@ std::string symbolize(u64 rip) {
 }
 
 bool is_wait(const std::string& s) {
-    static const char* waits[] = {"NtWaitFor", "NtDelayExecution", "ZwWaitFor", "NtRemoveIoCompletion",
+    static const char* waits[] = {"NtWaitFor", "NtDelayExecution", "ZwDelayExecution", "ZwWaitFor", "NtRemoveIoCompletion",
                                   "WaitOnAddress", "NtAlertThreadByThreadId", "RtlSleepConditionVariable",
                                   "NtUserMsgWaitForMultipleObjects", "NtSignalAndWaitForSingleObject",
                                   "NtWaitForAlertByThreadId", "SleepConditionVariable"};
@@ -70,6 +70,18 @@ void report(std::vector<Sample>& samples, int window, int period_ms) {
     }
     logf("[profile] window %d: %zu samples (%d ms period), %d busy, %.1f%% of busy in JIT code\n", window,
          samples.size(), period_ms, busy, busy ? 100.0 * jit / busy : 0.0);
+    int compile = 0, shims = 0;
+    for (auto& [n, c] : by_fn) {
+        if (n.find("Dynarmic::") != std::string::npos || n.find("Xbyak") != std::string::npos ||
+            n.find("tsl::") != std::string::npos || n.find("boost::") != std::string::npos ||
+            n.find("mcl::") != std::string::npos || n.find("Zydis") != std::string::npos)
+            compile += c;
+        else if (n.find("!abr::") != std::string::npos)
+            shims += c;
+    }
+    logf("[profile]   categories: JIT code %.1f%%, JIT compiler %.1f%%, wrapper %.1f%%, other %.1f%%\n",
+         busy ? 100.0 * jit / busy : 0.0, busy ? 100.0 * compile / busy : 0.0, busy ? 100.0 * shims / busy : 0.0,
+         busy ? 100.0 * (busy - jit - compile - shims) / busy : 0.0);
     std::vector<std::pair<int, std::string>> top;
     for (auto& [n, c] : by_fn) top.push_back({c, n});
     std::sort(top.rbegin(), top.rend());
