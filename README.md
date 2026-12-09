@@ -70,11 +70,15 @@ APK repack sites. The wrapper never loads it and warns when it is present.
 --width N --height N     window size (default 1280x720)
 --fullscreen             borderless fullscreen
 --trace=a,b              extra logging: jni,natives,io,assets,dl,egl,vk,thread,signal,
-                         mmap,syscall,prop,missing,looper,svc,verbose,all
+                         mmap,syscall,prop,missing,looper,media,audio,svc,verbose,all
 --stop-after=STAGE       load | init | jnionload | lifecycle | frames:N (bring-up checks)
 --hidden                 do not show the window (automated tests)
 --screenshot=N[,M]       save presented frames as BMP files in the data dir
 --tap=FRAME:X:Y          scripted tap once FRAME frames were presented
+--drag=FRAME:X1:Y1:X2:Y2 scripted drag (e.g. the slingshot) starting at FRAME
+--audio-dump=FILE        also write the mixed output (f32 stereo) to FILE
+--trace-icall=SUBSTR[,…] log Unity internal calls whose name contains SUBSTR
+--selftest               check the host<->guest call bridge and exit
 --dump-after=SECONDS     log every guest thread's location, then exit
 ```
 
@@ -87,14 +91,24 @@ Verified with 4.9.28163 on an RTX 5080 / Core Ultra 9 285K:
 * Unity and il2cpp boot, read `assets\bin\Data`, create a Vulkan device and
   swapchain, and render the title screen and Legal Terms dialog about 30 s after
   launch, then run at roughly 30 fps.
-* Mouse input works: accepting the terms loads the first level and its tutorial.
+* Mouse input works: accepting the terms loads the first level and its tutorial;
+  a level can be played to completion. Settings and progress persist in the data dir.
+* **Audio**: FMOD's AAudio output runs on SDL2 audio (24 kHz stereo float).
+* **Video**: Unity's `VideoPlayer` decodes through `libmediandk`, implemented on
+  Windows Media Foundation (`src/media.cpp`, decoded to NV12/PCM in the extractor,
+  buffer-mode `AMediaCodec`). Verified: the HEVC splash video with sound, and the
+  H.264 bird tutorial videos in the pause menu. Videos from `assets\Videos` and
+  `assets\Cutscenes` are opened from disk (their `jar:` URLs are rewritten).
+  The splash video is HEVC, which Media Foundation decodes only when Windows'
+  *HEVC Video Extensions* are installed; otherwise its picture track is dropped
+  (untested). H.264/AAC is decoded by Windows out of the box.
 
 Not done yet:
 
-* **Audio**: FMOD finds no OpenSL ES/AAudio device, so the game is silent.
-* **Video cutscenes**: `libmediandk` (AMediaCodec/AMediaExtractor) is stubbed.
 * Performance tuning (boot time, JIT translation is per thread), keyboard text
   input, multi-touch/gestures, and broader testing of gameplay and saves.
+* Story cutscenes (`assets\Cutscenes`) use the same path as the tutorial videos
+  but have not been reached in a test run yet.
 * The Apple GameKit/CloudKit plugins that the MetalBridge build references are
   unavailable on Android too and report `DllNotFoundException` in the log.
 

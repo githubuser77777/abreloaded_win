@@ -431,7 +431,7 @@ u64 g_dlsym(u64 handle, u64 sym) {
         for (elf::Module* m : loaded_modules())
             if ((r = m->lookup(s))) break;
     if (!r) r = aaudio_fallback(s);
-    if (r && s == "il2cpp_add_internal_call" && !g_icall_filter.empty()) r = wrap_add_internal_call(r);
+    if (r && s == "il2cpp_add_internal_call") r = wrap_add_internal_call(r);
     if (!r) {
         tl_dlerror = "undefined symbol: " + s;
         tl_dlerror_set = true;

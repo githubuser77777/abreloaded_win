@@ -197,7 +197,11 @@ u64 g_sensor_name(u64) {
 float g_sensor_resolution(u64) { return 0.0f; }
 
 // ---- image reader / hardware buffers (unsupported) --------------------------------------
-int g_media_unsupported() { return -10000; }  // AMEDIA_ERROR_UNSUPPORTED
+// Unity falls back to MediaCodec buffer output (see media.cpp) when no image reader exists.
+int g_media_unsupported() {
+    ABR_TRACE("media", "[media] AImageReader/AImage call rejected\n");
+    return -10002;  // AMEDIA_ERROR_UNSUPPORTED
+}
 void g_noop() {}
 
 }  // namespace
@@ -255,50 +259,6 @@ void register_android() {
     for (const char* n : {"AImageReader_delete", "AImage_delete", "AImage_deleteAsync", "AHardwareBuffer_describe",
                           "AHardwareBuffer_release"})
         ABR_REG(n, g_noop);
-}
-
-// ---- libmediandk: cutscene video is not supported yet --------------------------------------
-namespace {
-u64 g_media_null() { return 0; }
-s64 g_media_err() { return -10000; }
-void g_media_void() {}
-}  // namespace
-
-void register_media() {
-    static const char* keys[][2] = {
-        {"AMEDIAFORMAT_KEY_CHANNEL_COUNT", "channel-count"}, {"AMEDIAFORMAT_KEY_COLOR_FORMAT", "color-format"},
-        {"AMEDIAFORMAT_KEY_COLOR_RANGE", "color-range"}, {"AMEDIAFORMAT_KEY_COLOR_STANDARD", "color-standard"},
-        {"AMEDIAFORMAT_KEY_DURATION", "durationUs"}, {"AMEDIAFORMAT_KEY_ENCODER_DELAY", "encoder-delay"},
-        {"AMEDIAFORMAT_KEY_FRAME_RATE", "frame-rate"}, {"AMEDIAFORMAT_KEY_HEIGHT", "height"},
-        {"AMEDIAFORMAT_KEY_LANGUAGE", "language"}, {"AMEDIAFORMAT_KEY_MIME", "mime"},
-        {"AMEDIAFORMAT_KEY_ROTATION", "rotation-degrees"}, {"AMEDIAFORMAT_KEY_SAMPLE_RATE", "sample-rate"},
-        {"AMEDIAFORMAT_KEY_SLICE_HEIGHT", "slice-height"}, {"AMEDIAFORMAT_KEY_STRIDE", "stride"},
-        {"AMEDIAFORMAT_KEY_WIDTH", "width"},
-    };
-    for (auto& k : keys) {
-        u64* var = static_cast<u64*>(mem::gmalloc(8));
-        *var = gaddr(mem::gstrdup(k[1]));
-        imports::add_data(k[0], gaddr(var));
-    }
-    for (const char* n : {"AMediaExtractor_new", "AMediaCodec_createDecoderByType", "AMediaDataSource_new",
-                          "AMediaExtractor_getTrackFormat", "AMediaCodec_getOutputFormat", "AMediaCodec_getInputBuffer",
-                          "AMediaCodec_getOutputBuffer"})
-        ABR_REG(n, g_media_null);
-    for (const char* n : {"AMediaExtractor_setDataSource", "AMediaExtractor_setDataSourceFd",
-                          "AMediaExtractor_setDataSourceCustom", "AMediaExtractor_selectTrack", "AMediaExtractor_seekTo",
-                          "AMediaExtractor_readSampleData", "AMediaExtractor_getSampleTrackIndex",
-                          "AMediaCodec_configure", "AMediaCodec_start", "AMediaCodec_stop", "AMediaCodec_flush",
-                          "AMediaCodec_dequeueInputBuffer", "AMediaCodec_dequeueOutputBuffer",
-                          "AMediaCodec_queueInputBuffer", "AMediaCodec_releaseOutputBuffer",
-                          "AMediaCodec_setOutputSurface", "AMediaExtractor_getSampleTime"})
-        ABR_REG(n, g_media_err);
-    for (const char* n : {"AMediaExtractor_getTrackCount", "AMediaExtractor_advance", "AMediaFormat_getInt32",
-                          "AMediaFormat_getInt64", "AMediaFormat_getFloat", "AMediaFormat_getString"})
-        ABR_REG(n, g_media_null);
-    for (const char* n : {"AMediaExtractor_delete", "AMediaCodec_delete", "AMediaFormat_delete", "AMediaFormat_setInt32",
-                          "AMediaDataSource_delete", "AMediaDataSource_setClose", "AMediaDataSource_setGetSize",
-                          "AMediaDataSource_setReadAt", "AMediaDataSource_setUserdata"})
-        ABR_REG(n, g_media_void);
 }
 
 }  // namespace abr

@@ -1270,6 +1270,15 @@ JVal get_field(u64 self, const FieldId* f) {
         if (n == "SUPPORTED_ABIS" || n == "SUPPORTED_64_BIT_ABIS") return ret_obj(string_array({"arm64-v8a"}));
         if (n == "SUPPORTED_32_BIT_ABIS") return ret_obj(string_array({}));
     }
+    if (has(f->cls, "MediaCodecInfo$CodecCapabilities")) {
+        static const std::map<std::string, s32> c = {
+            {"COLOR_FormatYUV420Planar", 19}, {"COLOR_FormatYUV420PackedPlanar", 20},
+            {"COLOR_FormatYUV420SemiPlanar", 21}, {"COLOR_FormatYUV420PackedSemiPlanar", 39},
+            {"COLOR_TI_FormatYUV420PackedSemiPlanar", 0x7f000100}, {"COLOR_QCOM_FormatYUV420SemiPlanar", 0x7fa30c00},
+            {"COLOR_FormatSurface", 0x7f000789}, {"COLOR_FormatYUV420Flexible", 0x7f420888}};
+        auto it = c.find(n);
+        if (it != c.end()) return ret_int(it->second);
+    }
     if (n == "descriptor" && o) return ret_int(o->fd);
     if (f->sig == "Ljava/lang/String;") return ret_obj(new_str(""));
     ABR_TRACE("jni", "[jni] default field %s.%s %s\n", f->cls.c_str(), n.c_str(), f->sig.c_str());

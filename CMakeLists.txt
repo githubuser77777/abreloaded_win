@@ -124,7 +124,8 @@ target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_S
   "${vulkan_headers_SOURCE_DIR}/include")
 target_compile_definitions(abreloaded_win PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
-target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi)
+target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi
+  mfplat mfreadwrite mfuuid ole32)
 if(MSVC)
   target_compile_options(abreloaded_win PRIVATE /W3 /utf-8 /permissive- /Zc:preprocessor /bigobj)
   target_link_options(abreloaded_win PRIVATE /STACK:16777216)
