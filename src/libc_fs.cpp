@@ -1,4 +1,7 @@
 // libc: file descriptors, paths, directories, pipes, poll/select, /proc emulation.
+#define _CRT_RAND_S
+#include <stdlib.h>
+
 #include "bionic.h"
 #include "elf.h"
 #include "memory.h"
@@ -88,6 +91,8 @@ void init(const std::string& game_dir, const std::string& data_dir, const std::s
         {"/tmp", host("tmp")},
     };
     std::sort(g_map.begin(), g_map.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
+    // Unity resolves "assets/bin/Data/..." relative to the working directory.
+    g_cwd = apk_path();
 }
 
 const std::string& game_dir() { return g_game; }
@@ -342,7 +347,7 @@ int stat_host(const std::string& host, GStat* st) {
     return 0;
 }
 
-int stat_guest(const std::string& gpath, GStat* st) {
+int stat_guest_impl(const std::string& gpath, GStat* st) {
     std::string v;
     if (paths::virtual_file(gpath, v)) {
         FILETIME ft{};
@@ -361,8 +366,20 @@ int stat_guest(const std::string& gpath, GStat* st) {
     return stat_host(paths::to_host(gpath), st);
 }
 
+int stat_guest(const std::string& gpath, GStat* st) {
+    int r = stat_guest_impl(gpath, st);
+    ABR_TRACE("io", "[io] stat %s -> %d\n", gpath.c_str(), r);
+    return r;
+}
+
 // ---- open/close/read/write ------------------------------------------------------
+int do_open_impl(const std::string& gpath, int flags);
 int do_open(const std::string& gpath, int flags) {
+    int r = do_open_impl(gpath, flags);
+    if (r < 0) ABR_TRACE("io", "[io] open %s flags %x -> errno %d\n", gpath.c_str(), flags, -r);
+    return r;
+}
+int do_open_impl(const std::string& gpath, int flags) {
     auto f = std::make_shared<Fd>();
     f->guest_path = paths::guest_normalize(gpath);
     f->flags = flags;
@@ -372,7 +389,8 @@ int do_open(const std::string& gpath, int flags) {
         f->vdata = std::move(v);
         return alloc_fd(f);
     }
-    if (f->guest_path == "/dev/null" || f->guest_path == "/dev/zero") {
+    if (f->guest_path == "/dev/null" || f->guest_path == "/dev/zero" || f->guest_path == "/dev/urandom" ||
+        f->guest_path == "/dev/random") {
         f->kind = Fd::Null;
         return alloc_fd(f);
     }
@@ -427,7 +445,19 @@ s64 fd_pread_impl(Fd& f, void* buf, u64 len, s64 off) {
         std::memcpy(buf, f.vdata.data() + off, n);
         return static_cast<s64>(n);
     }
-    case Fd::Null: std::memset(buf, 0, len); return f.guest_path == "/dev/zero" ? static_cast<s64>(len) : 0;
+    case Fd::Null: {
+        if (f.guest_path == "/dev/urandom" || f.guest_path == "/dev/random") {
+            u8* b = static_cast<u8*>(buf);
+            for (u64 i = 0; i < len; i += 4) {
+                unsigned int v = 0;
+                rand_s(&v);
+                std::memcpy(b + i, &v, std::min<u64>(4, len - i));
+            }
+            return static_cast<s64>(len);
+        }
+        std::memset(buf, 0, len);
+        return f.guest_path == "/dev/zero" ? static_cast<s64>(len) : 0;
+    }
     case Fd::File: {
         u64 total = 0;
         while (total < len) {
@@ -907,6 +937,7 @@ struct GDir {
 };
 u64 g_opendir(u64 path) {
     std::string host = paths::to_host(gstr(path));
+    ABR_TRACE("io", "[io] opendir %s\n", gstr(path));
     DWORD a = GetFileAttributesW(widen(host).c_str());
     if (a == INVALID_FILE_ATTRIBUTES) {
         set_errno(G_ENOENT);

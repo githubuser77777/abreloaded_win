@@ -132,5 +132,6 @@ std::string describe_addr(u64 addr);
 void set_describer(std::string (*fn)(u64));
 void dump_state(Ctx& c, const char* why);
 void dump_current(const char* why);  // innermost context of the calling thread
+void dump_all_threads(const char* why);  // best effort, from any host thread
 
 }  // namespace abr::cpu

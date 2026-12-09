@@ -70,6 +70,7 @@ void register_all() {
     register_libc_misc();
     register_android();
     register_egl_gles();
+    register_vulkan();
     register_audio();
     register_media();
 }

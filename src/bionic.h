@@ -72,6 +72,7 @@ void register_libc_thread();
 void register_libc_misc();
 void register_android();
 void register_egl_gles();
+void register_vulkan();
 void register_audio();
 void register_media();
 

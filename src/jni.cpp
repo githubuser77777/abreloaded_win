@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -234,7 +237,7 @@ std::string unesc(const std::string& s) {
     std::string o;
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '%' && i + 2 < s.size()) {
-            o.push_back(static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16)));
+            o.push_back(static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)));
             i += 2;
         } else {
             o.push_back(s[i]);
@@ -273,9 +276,9 @@ void save_prefs(const std::string& name) {
 u64 prefs_value_obj(const std::pair<char, std::string>& v) {
     JVal j;
     switch (v.first) {
-    case 'I': j.i = static_cast<u64>(std::stoll(v.second)); return box('I', j);
-    case 'J': j.i = static_cast<u64>(std::stoll(v.second)); return box('J', j);
-    case 'F': j.d = std::stod(v.second); return box('F', j);
+    case 'I': j.i = static_cast<u64>(std::strtoll(v.second.c_str(), nullptr, 10)); return box('I', j);
+    case 'J': j.i = static_cast<u64>(std::strtoll(v.second.c_str(), nullptr, 10)); return box('J', j);
+    case 'F': j.d = std::strtod(v.second.c_str(), nullptr); return box('F', j);
     case 'Z': j.i = v.second == "1"; return box('Z', j);
     default: return new_str(v.second);
     }
@@ -341,6 +344,154 @@ u64 string_array(const std::vector<std::string>& items) {
     return a;
 }
 
+// ---- Java loopers: the UI thread and HandlerThreads run queued Runnables/Messages ----
+MethodId* method_id(u64 clazz, const char* name, const char* sig, bool is_static);
+struct LooperTask {
+    s64 due_ns;
+    u64 seq;
+    std::function<void()> fn;
+};
+struct JLooper {
+    std::string name;
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<LooperTask> tasks;
+    u64 next_seq = 0;
+    std::thread th;
+};
+JLooper* g_ui_looper = nullptr;
+u64 g_ui_looper_obj = 0;
+thread_local JLooper* tl_looper = nullptr;
+
+void looper_loop(JLooper* l) {
+    cpu::GuestThread* t = cpu::self();
+    std::snprintf(t->name, sizeof t->name, "%s", l->name.c_str());
+    tl_looper = l;
+    for (;;) {
+        std::function<void()> fn;
+        {
+            std::unique_lock lk(l->m);
+            for (;;) {
+                if (!l->tasks.empty()) {
+                    auto it = std::min_element(l->tasks.begin(), l->tasks.end(), [](auto& a, auto& b) {
+                        return a.due_ns != b.due_ns ? a.due_ns < b.due_ns : a.seq < b.seq;
+                    });
+                    s64 now = clock_now_ns(1);
+                    if (it->due_ns <= now) {
+                        fn = std::move(it->fn);
+                        l->tasks.erase(it);
+                        break;
+                    }
+                    l->cv.wait_for(lk, std::chrono::nanoseconds(std::min<s64>(it->due_ns - now, 50000000)));
+                } else {
+                    l->cv.wait_for(lk, std::chrono::milliseconds(50));
+                }
+            }
+        }
+        fn();
+    }
+}
+
+JLooper* new_looper(const std::string& name) {
+    auto* l = new JLooper();
+    l->name = name;
+    l->th = std::thread(looper_loop, l);
+    l->th.detach();
+    return l;
+}
+
+u64 looper_obj(JLooper* l) {
+    u64 h = new_obj("android/os/Looper");
+    obj(h)->fields["looper"].i = gaddr(l);
+    return h;
+}
+
+JLooper* looper_of(u64 h) {
+    JObj* o = obj(h);
+    if (!o) return g_ui_looper;
+    auto it = o->fields.find("looper");
+    return it != o->fields.end() && it->second.i ? gptr<JLooper>(it->second.i) : g_ui_looper;
+}
+
+void post(JLooper* l, s64 delay_ms, std::function<void()> fn) {
+    if (!l) l = g_ui_looper;
+    std::lock_guard lk(l->m);
+    l->tasks.push_back({clock_now_ns(1) + std::max<s64>(delay_ms, 0) * 1000000, l->next_seq++, std::move(fn)});
+    l->cv.notify_all();
+}
+
+// ---- interface proxies (bitter.jnibridge.JNIBridge) -------------------------------
+bool is_proxy(JObj* o) { return o && o->fields.count("proxy_ptr"); }
+
+u64 method_obj(const std::string& cls, const std::string& name, const std::string& sig) {
+    u64 m = new_obj("java/lang/reflect/Method");
+    JObj* x = obj(m);
+    x->s = name;
+    x->path = sig;
+    x->prefs = cls;
+    // FromReflectedMethod must yield the same jmethodID GetMethodID returns.
+    x->fields["mid"].i = gaddr(method_id(find_class(cls), name.c_str(), sig.c_str(), false));
+    return m;
+}
+
+// Call the guest's AndroidJavaProxy implementation for proxy.name(sig)(args).
+u64 invoke_proxy(JObj* proxy, const std::string& iface, const std::string& name, const std::string& sig,
+                 const std::vector<u64>& args) {
+    u64 fn;
+    {
+        std::lock_guard lk(g_mutex);
+        auto it = g_natives.find("bitter/jnibridge/JNIBridge.invoke");
+        fn = it == g_natives.end() ? 0 : it->second;
+    }
+    if (!fn) {
+        logf("[jni] proxy %s.%s called but JNIBridge.invoke is not registered\n", iface.c_str(), name.c_str());
+        return 0;
+    }
+    u64 arr = new_oarray("java/lang/Object", args.size());
+    for (size_t i = 0; i < args.size(); i++) obj(arr)->objs[i] = args[i];
+    ABR_TRACE("jni", "[jni] proxy invoke %s.%s%s\n", iface.c_str(), name.c_str(), sig.c_str());
+    return cpu::call(fn, {g_env, find_class("bitter/jnibridge/JNIBridge"), proxy->fields["proxy_ptr"].i,
+                          find_class(iface), method_obj(iface, name, sig), arr});
+}
+
+std::string proxy_iface(JObj* p, const char* hint) {
+    for (u64 c : p->objs) {
+        JObj* k = obj(c);
+        if (k && has(k->s, hint)) return k->s;
+    }
+    JObj* k = p->objs.empty() ? nullptr : obj(p->objs[0]);
+    return k ? k->s : "java/lang/Object";
+}
+
+// Run a java.lang.Runnable we were handed.
+void run_runnable(u64 r) {
+    JObj* o = obj(r);
+    if (is_proxy(o)) invoke_proxy(o, proxy_iface(o, "Runnable"), "run", "()V", {});
+    else ABR_TRACE("jni", "[jni] cannot run non-proxy Runnable of class %s\n", o ? o->cls.c_str() : "null");
+}
+
+// Deliver an android.os.Message to its Handler's callback.
+void dispatch_message(u64 handler, u64 msg) {
+    JObj* h = obj(handler);
+    if (!h) return;
+    u64 cb = h->fields["callback"].i;
+    if (JObj* m = obj(msg); m && m->fields.count("callback") && m->fields["callback"].i) {
+        run_runnable(m->fields["callback"].i);
+        return;
+    }
+    JObj* c = obj(cb);
+    if (is_proxy(c)) invoke_proxy(c, proxy_iface(c, "Callback"), "handleMessage", "(Landroid/os/Message;)Z", {msg});
+    else ABR_TRACE("jni", "[jni] message for handler without a proxy callback dropped\n");
+}
+
+u64 new_message(u64 handler, s64 what) {
+    u64 m = new_obj("android/os/Message");
+    JObj* x = obj(m);
+    x->fields["what"].i = static_cast<u64>(what);
+    x->fields["target"].i = handler;
+    return m;
+}
+
 // Read up to n bytes from an fd-backed stream object.
 s64 stream_read(JObj* s, void* buf, s64 n) {
     if (s->fd < 0) return -1;
@@ -354,6 +505,11 @@ s64 stream_read(JObj* s, void* buf, s64 n) {
     return got;
 }
 
+struct MethodId;
+struct FieldId;
+MethodId* method_id(u64 clazz, const char* name, const char* sig, bool is_static);
+FieldId* field_id(u64 clazz, const char* name, const char* sig, bool is_static);
+
 JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     const std::string& name = m->name;
     JObj* o = obj(self);
@@ -362,6 +518,170 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     auto arg_str = [&](size_t i) { return i < a.size() ? str_of(a[i].i) : std::string(); };
     auto is = [&](const char* c) { return has(cls, c) || has(rcls, c); };
     ABR_TRACE("jni", "[jni] call %s.%s%s (recv %s)\n", cls.c_str(), name.c_str(), m->sig.c_str(), rcls.c_str());
+
+    // ---- Unity's ReflectionHelper: resolves IDs for managed AndroidJNI calls --------
+    if (is("ReflectionHelper") && (name == "getMethodID" || name == "getConstructorID" || name == "getFieldID")) {
+        u64 klass = a.size() > 0 ? a[0].i : 0;
+        if (name == "getConstructorID") {
+            u64 r = new_obj("java/lang/reflect/Constructor");
+            obj(r)->fields["mid"].i = gaddr(method_id(klass, "<init>", arg_str(1).c_str(), false));
+            return ret_obj(r);
+        }
+        bool is_static = a.size() > 3 && a[3].i != 0;
+        std::string n = arg_str(1), s = arg_str(2);
+        ABR_TRACE("jni", "[jni] ReflectionHelper.%s(%s, %s, static=%d)\n", name.c_str(), n.c_str(), s.c_str(), is_static);
+        if (name == "getFieldID") {
+            u64 r = new_obj("java/lang/reflect/Field");
+            obj(r)->fields["fid"].i = gaddr(field_id(klass, n.c_str(), s.c_str(), is_static));
+            return ret_obj(r);
+        }
+        u64 r = new_obj("java/lang/reflect/Method");
+        obj(r)->fields["mid"].i = gaddr(method_id(klass, n.c_str(), s.c_str(), is_static));
+        return ret_obj(r);
+    }
+
+    // ---- JNIBridge proxies, reflection, loopers -------------------------------------------
+    if (is("bitter/jnibridge/JNIBridge")) {
+        if (name == "newInterfaceProxy") {
+            u64 p = new_obj("bitter/jnibridge/Proxy");
+            obj(p)->fields["proxy_ptr"].i = a[0].i;
+            if (JObj* arr = obj(a[1].i)) obj(p)->objs = arr->objs;
+            ABR_TRACE("jni", "[jni] new proxy for %s\n", proxy_iface(obj(p), "").c_str());
+            return ret_obj(p);
+        }
+        if (name == "disableInterfaceProxy") {
+            if (JObj* p = obj(a[0].i)) p->fields.erase("proxy_ptr");
+            return {};
+        }
+    }
+    if (is_proxy(o) && name != "hashCode" && name != "equals" && name != "toString") {
+        std::vector<u64> args;
+        for (size_t i = 0; i < a.size() && i < m->parsed.args.size(); i++) {
+            char t = m->parsed.args[i];
+            args.push_back(t == 'L' ? a[i].i : box(t == 'B' || t == 'S' || t == 'C' ? 'I' : t, a[i]));
+        }
+        u64 r = invoke_proxy(o, cls, name, m->sig, args);
+        JObj* ro = obj(r);
+        if (m->parsed.ret == 'L' || m->parsed.ret == '[') return ret_obj(r);
+        if (m->parsed.ret == 'V' || !ro) return {};
+        if (m->parsed.ret == 'F' || m->parsed.ret == 'D') return ret_f(ro->box == 'F' || ro->box == 'D' ? ro->boxed.d : 0);
+        return ret_int(static_cast<s64>(ro->boxed.i));
+    }
+    if (o && o->cls == "java/lang/reflect/Method") {
+        if (name == "getName") return ret_obj(new_str(o->s));
+        if (name == "getDeclaringClass") return ret_obj(find_class(o->prefs));
+        if (name == "toString" || name == "toGenericString") return ret_obj(new_str(o->prefs + "." + o->s + o->path));
+        if (name == "getParameterTypes") {
+            Sig s = parse_sig(o->path);
+            u64 arr = new_oarray("java/lang/Class", s.args.size());
+            for (size_t i = 0; i < s.args.size(); i++) obj(arr)->objs[i] = find_class(std::string(1, s.args[i]));
+            return ret_obj(arr);
+        }
+        if (name == "getParameterCount") return ret_int(static_cast<s64>(parse_sig(o->path).args.size()));
+        if (name == "getReturnType") {
+            Sig s = parse_sig(o->path);
+            return ret_obj(find_class(s.ret == 'L' ? s.ret_cls : std::string(1, s.ret)));
+        }
+        if (name == "isDefault" || name == "isVarArgs") return ret_int(0);
+    }
+    if (name == "runOnUiThread") {
+        u64 r = a[0].i;
+        post(g_ui_looper, 0, [r] { run_runnable(r); });
+        return {};
+    }
+    if (is("android/os/Looper")) {
+        if (name == "getMainLooper") return ret_obj(g_ui_looper_obj);
+        if (name == "myLooper") return ret_obj(tl_looper ? looper_obj(tl_looper) : g_ui_looper_obj);
+        if (name == "prepare" || name == "loop" || name == "quit" || name == "quitSafely") return {};
+        if (name == "getThread") return ret_obj(new_obj("java/lang/Thread"));
+    }
+    if (is("android/view/Choreographer")) {
+        if (name == "getInstance") {
+            u64 c = new_obj("android/view/Choreographer");
+            obj(c)->fields["looper"].i = gaddr(tl_looper ? tl_looper : g_ui_looper);
+            return ret_obj(c);
+        }
+        if ((name == "postFrameCallback" || name == "postFrameCallbackDelayed") && o) {
+            JLooper* l = o->fields.count("looper") ? gptr<JLooper>(o->fields["looper"].i) : g_ui_looper;
+            u64 cb = a[0].i;
+            s64 delay_ns = name == "postFrameCallbackDelayed" && a.size() > 1 ? static_cast<s64>(a[1].i) * 1000000 : 0;
+            constexpr s64 kPeriod = 16666667;
+            s64 now = clock_now_ns(1);
+            s64 due = ((now + delay_ns) / kPeriod + 1) * kPeriod;
+            std::lock_guard lk(l->m);
+            l->tasks.push_back({due, l->next_seq++, [cb, due] {
+                                    JObj* p = obj(cb);
+                                    JVal t;
+                                    t.i = static_cast<u64>(due);
+                                    if (is_proxy(p))
+                                        invoke_proxy(p, "android/view/Choreographer$FrameCallback", "doFrame", "(J)V", {box('J', t)});
+                                }});
+            l->cv.notify_all();
+            return {};
+        }
+        if (name == "removeFrameCallback") return {};
+    }
+    if (o && o->cls == "android/os/HandlerThread") {
+        if (name == "start" && !o->fields.count("looper"))
+            o->fields["looper"].i = gaddr(new_looper(o->s.empty() ? "HandlerThread" : o->s));
+        if (name == "getLooper") return ret_obj(looper_obj(looper_of(self)));
+        if (name == "quit" || name == "quitSafely") return ret_int(1);
+        if (name == "getThreadId") return ret_int(0);
+        if (name == "start") return {};
+    }
+    if (o && (o->cls == "java/lang/Thread" || is("java/lang/Thread")) && name == "start" && o->fields.count("target")) {
+        u64 r = o->fields["target"].i;
+        std::thread([r] { run_runnable(r); }).detach();
+        return {};
+    }
+    if (is("android/os/Handler") && o) {
+        JLooper* l = looper_of(o->fields.count("looper") ? o->fields["looper"].i : 0);
+        if (o->fields.count("looper") && o->fields["looper"].i) l = gptr<JLooper>(o->fields["looper"].i);
+        if (name == "post" || name == "postAtFrontOfQueue" || name == "postDelayed" || name == "postAtTime") {
+            u64 r = a[0].i;
+            s64 delay = name == "postDelayed" && a.size() > 1 ? static_cast<s64>(a[1].i) : 0;
+            post(l, delay, [r] { run_runnable(r); });
+            return ret_int(1);
+        }
+        if (name == "obtainMessage") {
+            u64 msg = new_message(self, a.empty() ? 0 : static_cast<s32>(a[0].i));
+            JObj* x = obj(msg);
+            const auto& t = m->parsed.args;
+            if (t.size() == 2) x->fields["obj"].i = a[1].i;
+            if (t.size() >= 3) {
+                x->fields["arg1"].i = a[1].i;
+                x->fields["arg2"].i = a[2].i;
+            }
+            if (t.size() == 4) x->fields["obj"].i = a[3].i;
+            return ret_obj(msg);
+        }
+        if (name == "sendMessage" || name == "sendMessageDelayed" || name == "sendMessageAtFrontOfQueue" ||
+            name == "sendEmptyMessage" || name == "sendEmptyMessageDelayed") {
+            bool empty = has(name, "Empty");
+            u64 msg = empty ? new_message(self, static_cast<s32>(a[0].i)) : a[0].i;
+            s64 delay = has(name, "Delayed") && a.size() > 1 ? static_cast<s64>(a[1].i) : 0;
+            post(l, delay, [self, msg] { dispatch_message(self, msg); });
+            return ret_int(1);
+        }
+        if (name == "getLooper") return ret_obj(looper_obj(l));
+        if (name == "hasMessages" || name == "hasCallbacks") return ret_int(0);
+        if (has(name, "remove")) return {};
+    }
+    if (is("android/os/Message")) {
+        if (name == "sendToTarget" && o) {
+            u64 h = o->fields["target"].i;
+            JObj* ho = obj(h);
+            JLooper* l = ho && ho->fields.count("looper") && ho->fields["looper"].i ? gptr<JLooper>(ho->fields["looper"].i) : g_ui_looper;
+            u64 msg = self;
+            post(l, 0, [h, msg] { dispatch_message(h, msg); });
+            return {};
+        }
+        if (name == "obtain" && m->is_static) {
+            u64 msg = new_message(a.empty() ? 0 : a[0].i, a.size() > 1 ? static_cast<s32>(a[1].i) : 0);
+            return ret_obj(msg);
+        }
+        if (name == "recycle") return {};
+    }
 
     // ---- java.lang basics ---------------------------------------------------------
     if (o && o->kind == JObj::Str) {
@@ -512,7 +832,10 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     if (name == "getLongVersionCode") return ret_int(28163);
     if (name == "hasSystemFeature") {
         std::string f = arg_str(0);
-        return ret_int(f.find("touchscreen") != std::string::npos || f.find("opengles") != std::string::npos);
+        bool yes = f.find("touchscreen") != std::string::npos || f.find("opengles") != std::string::npos ||
+                   f.find("vulkan") != std::string::npos;
+        ABR_TRACE("jni", "[jni] hasSystemFeature(%s) -> %d\n", f.c_str(), yes);
+        return ret_int(yes);
     }
     if (name == "getSystemService") return ret_obj(new_obj("android/app/SystemService:" + arg_str(0)));
     if (name == "getResources") return ret_obj(new_obj("android/content/res/Resources"));
@@ -524,6 +847,18 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
     if (name == "getDecorView" || name == "getRootView") return ret_obj(new_obj("android/view/View"));
     if (name == "getIntent") return ret_obj(new_obj("android/content/Intent"));
     if (name == "getClassLoader") return ret_obj(new_obj("java/lang/ClassLoader"));
+    if (name == "findLibrary") {
+        std::string lib = "lib" + arg_str(0) + ".so";
+        std::string dir = "/data/app/" + paths::package() + "-1/lib/arm64/";
+        bool present = GetFileAttributesW(widen(paths::game_dir() + "\\lib\\arm64-v8a\\" + lib).c_str()) != INVALID_FILE_ATTRIBUTES;
+        logf("[jni] findLibrary(%s) -> %s\n", arg_str(0).c_str(), present ? (dir + lib).c_str() : "null");
+        return ret_obj(present ? new_str(dir + lib) : 0);
+    }
+    if (is("AlertDialog")) {
+        if (name == "setTitle" || name == "setMessage") logf("[dialog] %s: %s\n", name.c_str(), arg_str(0).c_str());
+        if (m->parsed.ret == 'L' && has(m->parsed.ret_cls, "Builder")) return ret_obj(self);
+        if (name == "create") return ret_obj(new_obj("android/app/AlertDialog"));
+    }
     if (name == "loadClass" || name == "forName") {
         std::string n = arg_str(0);
         std::replace(n.begin(), n.end(), '.', '/');
@@ -664,11 +999,12 @@ JVal call(u64 self, const MethodId* m, std::vector<JVal>& a) {
             return ret_obj(mp);
         }
         auto it = p.kv.find(k);
-        if (name == "getString") return ret_obj(it != p.kv.end() ? new_str(it->second.second) : a[1].i);
+        auto typed = [&](const char* types) { return it != p.kv.end() && std::strchr(types, it->second.first); };
+        if (name == "getString") return ret_obj(typed("S") ? new_str(it->second.second) : a[1].i);
         if (name == "getInt" || name == "getLong")
-            return it != p.kv.end() ? ret_int(std::stoll(it->second.second)) : a[1];
-        if (name == "getBoolean") return it != p.kv.end() ? ret_int(it->second.second == "1") : a[1];
-        if (name == "getFloat") return it != p.kv.end() ? ret_f(std::stod(it->second.second)) : a[1];
+            return typed("IJ") ? ret_int(std::strtoll(it->second.second.c_str(), nullptr, 10)) : a[1];
+        if (name == "getBoolean") return typed("Z") ? ret_int(it->second.second == "1") : a[1];
+        if (name == "getFloat") return typed("F") ? ret_f(std::strtod(it->second.second.c_str(), nullptr)) : a[1];
         if (name == "putString") p.kv[k] = {'S', arg_str(1)};
         else if (name == "putInt") p.kv[k] = {'I', std::to_string(static_cast<s32>(a[1].i))};
         else if (name == "putLong") p.kv[k] = {'J', std::to_string(static_cast<s64>(a[1].i))};
@@ -1035,7 +1371,9 @@ template <int Fixed, int MidReg, ArgForm Form>
 void call_handler(cpu::Regs& r, void*) {
     auto* m = gptr<MethodId>(r.x(MidReg));
     if (!m) {
-        logf("[jni] call with NULL methodID from %s\n", cpu::describe_addr(r.lr()).c_str());
+        static std::atomic<int> dumps{0};
+        if (dumps++ == 0) cpu::dump_current("JNI call with NULL methodID");
+        ABR_TRACE("jni", "[jni] call with NULL methodID from %s\n", cpu::describe_addr(r.lr()).c_str());
         r.set_x(0, 0);
         return;
     }
@@ -1080,6 +1418,17 @@ void new_object_handler(cpu::Regs& r, void*) {
             p = (parent && parent->cls == "java/io/File" ? parent->path : p) + "/" + str_of(args[1].i);
         }
         obj(o)->path = p;
+    }
+    if (m && (cls == "android/os/Handler" || cls == "android/os/HandlerThread" || cls == "java/lang/Thread")) {
+        JObj* x = obj(o);
+        for (size_t i = 0; i < args.size() && i < m->parsed.args.size(); i++) {
+            if (m->parsed.args[i] != 'L') continue;
+            JObj* arg = obj(args[i].i);
+            if (!arg) continue;
+            if (arg->cls == "android/os/Looper") x->fields["looper"] = arg->fields["looper"];
+            else if (is_proxy(arg)) x->fields[cls == "java/lang/Thread" ? "target" : "callback"].i = args[i].i;
+            else if (arg->kind == JObj::Str) x->s = arg->s;
+        }
     }
     r.set_x(0, o);
 }
@@ -1227,6 +1576,24 @@ ENV_FN(NewDirectByteBuffer) {
     r.set_x(0, b);
 }
 ENV_FN(GetObjectRefType) { r.set_x(0, 2); }  // JNIGlobalRefType
+ENV_FN(FromReflectedMethod) {
+    JObj* o = obj(r.x(1));
+    r.set_x(0, o ? o->fields["mid"].i : 0);
+}
+ENV_FN(FromReflectedField) {
+    JObj* o = obj(r.x(1));
+    r.set_x(0, o ? o->fields["fid"].i : 0);
+}
+ENV_FN(ToReflectedMethod) {
+    u64 m = new_obj("java/lang/reflect/Method");
+    obj(m)->fields["mid"].i = r.x(2);
+    r.set_x(0, m);
+}
+ENV_FN(ToReflectedField) {
+    u64 f = new_obj("java/lang/reflect/Field");
+    obj(f)->fields["fid"].i = r.x(2);
+    r.set_x(0, f);
+}
 
 // JavaVM
 void vm_GetEnv(cpu::Regs& r, void*) {
@@ -1256,8 +1623,12 @@ void init() {
     }
     set(4, "GetVersion", &env_GetVersion);
     set(6, "FindClass", &env_FindClass);
+    set(7, "FromReflectedMethod", &env_FromReflectedMethod);
+    set(8, "FromReflectedField", &env_FromReflectedField);
+    set(9, "ToReflectedMethod", &env_ToReflectedMethod);
     set(10, "GetSuperclass", &env_GetSuperclass);
     set(11, "IsAssignableFrom", &env_IsAssignableFrom);
+    set(12, "ToReflectedField", &env_ToReflectedField);
     set(13, "Throw", &env_Throw);
     set(14, "ThrowNew", &env_ThrowNew);
     set(15, "ExceptionOccurred", &env_Zero);
@@ -1291,6 +1662,7 @@ void init() {
         set(116 + t * 3, "CallStaticMethodA", &call_handler<3, 2, ArgForm::Array>);
     }
     set(94, "GetFieldID", &env_GetFieldID);
+    set(113, "GetStaticMethodID", &env_GetStaticMethodID);
     set(144, "GetStaticFieldID", &env_GetStaticFieldID);
     const char types[] = {'L', 'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D'};
     cpu::SvcFn getters[] = {&get_field_handler<'L'>, &get_field_handler<'Z'>, &get_field_handler<'B'>,
@@ -1358,9 +1730,11 @@ void init() {
     g_vm = gaddr(&vm_ptr);
 
     g_context = new_obj("org/metalbridge/host/PortActivity");
-    g_player = new_obj("com/unity3d/player/UnityPlayer");
+    g_player = new_obj("com/unity3d/player/UnityPlayerForActivityOrService");
     g_surface = new_obj("android/view/Surface");
     g_assets = new_obj("android/content/res/AssetManager");
+    g_ui_looper = new_looper("UI thread");
+    g_ui_looper_obj = looper_obj(g_ui_looper);
 }
 
 u64 vm() { return g_vm; }

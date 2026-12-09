@@ -101,6 +101,35 @@ bool safe_cas128(u64 a, const A64::Vector& v, const A64::Vector& expected, bool*
         return false;
     }
 }
+
+// Run a host import implementation; returns false (with fault details) if it faulted,
+// typically because the guest passed an invalid pointer.
+int capture_fault(EXCEPTION_POINTERS* ep, u32* code, u64* addr) {
+    *code = ep->ExceptionRecord->ExceptionCode;
+    *addr = ep->ExceptionRecord->NumberParameters > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    return *code == 0xE06D7363u ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
+}
+bool invoke_guarded(SvcFn fn, Regs& r, void* user, u32* code, u64* addr) {
+    __try {
+        fn(r, user);
+        return true;
+    } __except (capture_fault(GetExceptionInformation(), code, addr)) {
+        return false;
+    }
+}
+
+// C++ exceptions from host code must never unwind through JIT frames.
+bool invoke_checked(SvcFn fn, Regs& r, void* user, u32* code, u64* addr, std::string* what) {
+    try {
+        return invoke_guarded(fn, r, user, code, addr);
+    } catch (const std::exception& e) {
+        *what = e.what();
+    } catch (...) {
+        *what = "unknown C++ exception";
+    }
+    *code = 0xE06D7363u;
+    return false;
+}
 }  // namespace
 
 struct Callbacks;
@@ -313,7 +342,20 @@ void Callbacks::CallSVC(u32 swi) {
         fatal("unknown SVC #%u", swi);
     }
     Regs r(*c);
-    e.fn(r, e.user);
+    ABR_TRACE("svc", "[svc] tid %d -> %s (lr %s)\n", t->tid, e.name, describe_addr(c->jit->GetRegister(30)).c_str());
+    u32 code = 0;
+    u64 addr = 0;
+    std::string what;
+    if (!invoke_checked(e.fn, r, e.user, &code, &addr, &what)) {
+        char why[320];
+        if (!what.empty())
+            std::snprintf(why, sizeof why, "host C++ exception '%s' inside import %s", what.c_str(), e.name);
+        else
+            std::snprintf(why, sizeof why, "host fault 0x%08x at 0x%llx inside import %s", code, (unsigned long long)addr, e.name);
+        dump_state(*c, why);
+        fatal("%s (called from %s)", why, describe_addr(c->jit->GetRegister(30)).c_str());
+    }
+    ABR_TRACE("svc", "[svc] tid %d <- %s\n", t->tid, e.name);
     if (t->exiting) c->jit->HaltExecution(kHaltExit);
     else if (has_deliverable(t)) c->jit->HaltExecution(kHaltSignal);
 }
@@ -631,6 +673,29 @@ void dump_current(const char* why) {
         return;
     }
     dump_state(*t->ctxs[t->depth - 1], why);
+}
+
+void dump_all_threads(const char* why) {
+    std::lock_guard lk(g_threads_mutex);
+    logf("==== all guest threads (%s) ====\n", why);
+    for (auto& [tid, t] : g_threads) {
+        std::lock_guard cl(t->ctx_mutex);
+        int d = t->depth;
+        if (d == 0 || d > static_cast<int>(t->ctxs.size())) {
+            logf("-- tid %d %s: idle\n", tid, t->name);
+            continue;
+        }
+        Ctx& c = *t->ctxs[d - 1];
+        logf("-- tid %d %s depth %d: pc %s lr %s\n", tid, t->name, d, describe_addr(c.jit->GetPC()).c_str(),
+             describe_addr(c.jit->GetRegister(30)).c_str());
+        u64 fp = c.jit->GetRegister(29);
+        for (int i = 0; i < 12 && fp && (fp & 7) == 0 && mem::readable(fp, 16); i++) {
+            u64 next = *gptr<u64>(fp), ret = *gptr<u64>(fp + 8);
+            logf("     #%02d %s\n", i, describe_addr(ret).c_str());
+            if (next <= fp) break;
+            fp = next;
+        }
+    }
 }
 
 void dump_state(Ctx& c, const char* why) {

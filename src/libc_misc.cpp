@@ -391,7 +391,7 @@ void h_syscall(cpu::Regs& r, void*) {
 const char* kFakeLibs[] = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libEGL.so",
                            "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so", "libaaudio.so",
                            "libmediandk.so", "libz.so", "libnativewindow.so", "libjnigraphics.so", "libc++_shared.so",
-                           "libstdc++.so", "libsync.so"};
+                           "libstdc++.so", "libsync.so", "libvulkan.so"};
 u8 g_fake_handles[std::size(kFakeLibs)];
 thread_local std::string tl_dlerror;
 thread_local bool tl_dlerror_set = false;

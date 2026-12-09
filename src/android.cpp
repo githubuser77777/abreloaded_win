@@ -7,6 +7,7 @@
 
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace abr {
@@ -120,13 +121,46 @@ struct FrameCb {
 std::mutex g_choreo_mutex;
 std::vector<FrameCb> g_frame_cbs;
 u8 g_choreographer_obj[16];
+std::once_flag g_vsync_once;
 
-u64 g_choreo_instance() { return gaddr(g_choreographer_obj); }
+// Fires queued frame callbacks at ~60 Hz, like the display's vsync on Android.
+void vsync_thread() {
+    cpu::self();
+    std::snprintf(cpu::self()->name, sizeof cpu::self()->name, "vsync");
+    const s64 period = 16666667;
+    s64 next = clock_now_ns(1) + period;
+    for (;;) {
+        s64 now = clock_now_ns(1);
+        if (now < next) {
+            Sleep(static_cast<DWORD>(std::max<s64>((next - now) / 1000000, 1)));
+            continue;
+        }
+        next += period;
+        if (next < now) next = now + period;
+        std::vector<FrameCb> cbs;
+        {
+            std::lock_guard lk(g_choreo_mutex);
+            cbs.swap(g_frame_cbs);
+        }
+        for (auto& c : cbs) cpu::call(c.cb, {static_cast<u64>(now), c.data});
+    }
+}
+
+void start_vsync() {
+    std::call_once(g_vsync_once, [] { std::thread(vsync_thread).detach(); });
+}
+
+u64 g_choreo_instance() {
+    start_vsync();
+    return gaddr(g_choreographer_obj);
+}
 void g_choreo_post(u64, u64 cb, u64 data) {
+    start_vsync();
     std::lock_guard lk(g_choreo_mutex);
     g_frame_cbs.push_back({cb, data, false, 0});
 }
 void g_choreo_post64(u64, u64 cb, u64 data) {
+    start_vsync();
     std::lock_guard lk(g_choreo_mutex);
     g_frame_cbs.push_back({cb, data, true, 0});
 }
@@ -170,14 +204,7 @@ void g_noop() {}
 
 u64 native_window() { return gaddr(&g_window); }
 
-void pump_choreographer(s64 now) {
-    std::vector<FrameCb> cbs;
-    {
-        std::lock_guard lk(g_choreo_mutex);
-        cbs.swap(g_frame_cbs);
-    }
-    for (auto& c : cbs) cpu::call(c.cb, {static_cast<u64>(now), c.data});
-}
+void pump_choreographer(s64) {}
 
 void pump_main_looper() {
     if (tl_looper) looper_poll(tl_looper, 0, 0, 0, 0);

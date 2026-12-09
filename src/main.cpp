@@ -12,8 +12,13 @@
 
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
+#include <SDL_vulkan.h>
 
+#include <atomic>
+#include <csignal>
 #include <cstdio>
+#include <exception>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -31,7 +36,10 @@ struct Options {
     std::string game_dir;
     std::string data_dir;
     std::string stop_after;  // load | init | jnionload | lifecycle | frames:N
+    std::string gfx = "vulkan";
     int width = 1280, height = 720;
+    bool hidden = false;   // test runs: do not show the window
+    int dump_after = 0;    // seconds; log every guest thread's location, then exit
     bool fullscreen = false;
 };
 
@@ -68,6 +76,38 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+void on_terminate() {
+    const char* what = "unknown";
+    try {
+        if (auto e = std::current_exception()) std::rethrow_exception(e);
+    } catch (const std::exception& ex) {
+        what = ex.what();
+        logf("[crash] uncaught C++ exception: %s\n", what);
+    } catch (...) {
+        logf("[crash] uncaught non-std C++ exception\n");
+    }
+    cpu::dump_current("std::terminate");
+    std::fflush(nullptr);
+    TerminateProcess(GetCurrentProcess(), 3);
+}
+
+void on_sigabrt(int) {
+    logf("[crash] host abort()\n");
+    cpu::dump_current("abort");
+    std::fflush(nullptr);
+    TerminateProcess(GetCurrentProcess(), 3);
+}
+
+// CRT functions called with parameters the guest supplied (e.g. strftime formats)
+// must fail with EINVAL instead of fast-failing the whole process.
+void on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    static std::atomic<int> count{0};
+    if (count++ < 8) {
+        logf("[crt] invalid parameter passed to a CRT function\n");
+        cpu::dump_current("CRT invalid parameter");
+    }
+}
+
 bool file_exists(const std::string& p) { return GetFileAttributesW(widen(p).c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 std::string default_data_dir() {
@@ -86,6 +126,9 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--data-dir") o.data_dir = next();
         else if (a.rfind("--trace=", 0) == 0) trace_enable(a.substr(8));
         else if (a.rfind("--stop-after=", 0) == 0) o.stop_after = a.substr(13);
+        else if (a.rfind("--gfx=", 0) == 0) o.gfx = a.substr(6);
+        else if (a == "--hidden") o.hidden = true;
+        else if (a.rfind("--dump-after=", 0) == 0) o.dump_after = std::atoi(a.c_str() + 13);
         else if (a == "--width") o.width = std::atoi(next().c_str());
         else if (a == "--height") o.height = std::atoi(next().c_str());
         else if (a == "--fullscreen") o.fullscreen = true;
@@ -104,9 +147,12 @@ void usage() {
                  "  --data-dir <dir>       writable data (default %%LOCALAPPDATA%%\\abreloaded_win)\n"
                  "  --width N --height N   window size (default 1280x720)\n"
                  "  --fullscreen           borderless fullscreen\n"
+                 "  --gfx=vulkan|gles      graphics API offered to Unity (default vulkan; 4.x builds need it)\n"
                  "  --trace=a,b            log categories: jni,natives,io,assets,dl,egl,thread,signal,\n"
                  "                         mmap,syscall,prop,missing,looper,verbose,all\n"
-                 "  --stop-after=STAGE     load | init | jnionload | lifecycle | frames:N\n");
+                 "  --stop-after=STAGE     load | init | jnionload | lifecycle | frames:N\n"
+                 "  --hidden               do not show the window (automated tests)\n"
+                 "  --dump-after=SECONDS   log every guest thread's location after SECONDS, then exit\n");
 }
 
 elf::Module* load_module(const std::string& lib_dir, const std::string& name, bool required) {
@@ -151,8 +197,8 @@ void run_initializers(elf::Module* m) {
 }
 
 u64 native(const char* name) {
-    u64 a = jni::registered_native("com/unity3d/player/UnityPlayer", name);
-    if (a) return a;
+    for (const char* cls : {"com/unity3d/player/UnityPlayerForActivityOrService", "com/unity3d/player/UnityPlayer"})
+        if (u64 a = jni::registered_native(cls, name)) return a;
     for (auto& f : kFallbackNatives)
         if (std::strcmp(f.name, name) == 0 && f.off) {
             logf("[boot] %s not registered; using libunity+0x%llx\n", name, (unsigned long long)f.off);
@@ -184,6 +230,143 @@ bool stop_here(const Options& o, const char* stage) {
     return false;
 }
 
+
+// ---- game thread ---------------------------------------------------------------------------
+struct InputEvent {
+    enum Kind { Touch, Key, Resize, Focus } kind = Touch;
+    int action = 0;
+    float x = 0, y = 0;
+    int keycode = 0;
+};
+std::mutex g_input_mutex;
+std::vector<InputEvent> g_input;
+std::atomic<bool> g_quit{false}, g_game_done{false};
+std::atomic<int> g_exit_code{0};
+
+void push_input(const InputEvent& e) {
+    std::lock_guard lk(g_input_mutex);
+    g_input.push_back(e);
+}
+
+struct GameSetup {
+    Options opt;
+    elf::Module *libmain = nullptr, *il2cpp = nullptr, *cloudkit = nullptr;
+    bool use_vulkan = true;
+} g_game;
+
+void finish_game(int code) {
+    g_exit_code = code;
+    g_game_done = true;
+    SDL_Event e{};
+    e.type = SDL_USEREVENT;
+    SDL_PushEvent(&e);
+}
+
+void run_game() {
+    const Options& opt = g_game.opt;
+    cpu::GuestThread* main_thread = cpu::make_thread(16u << 20);
+    cpu::make_main(main_thread);
+    std::snprintf(main_thread->name, sizeof main_thread->name, "UnityMain");
+    cpu::bind_current(main_thread);
+
+    // ---- M2: initializers -----------------------------------------------------------------
+    run_initializers(g_game.libmain);
+    run_initializers(g_unity);
+    run_initializers(g_game.il2cpp);
+    if (g_game.cloudkit) run_initializers(g_game.cloudkit);
+    if (stop_here(opt, "init")) return;
+
+    // ---- M4: JNI_OnLoad -----------------------------------------------------------------------
+    patch_debugger_wait();
+    // Android's Java UI thread owns a native looper before Unity loads.
+    if (u64 prep = imports::resolve("ALooper_prepare")) cpu::call(prep, {0});
+    if (u64 onload = g_unity->lookup("JNI_OnLoad")) {
+        u64 v = cpu::call(onload, {jni::vm(), 0});
+        logf("[boot] libunity JNI_OnLoad returned 0x%llx\n", (unsigned long long)(v & 0xffffffff));
+    } else {
+        fatal("libunity.so exports no JNI_OnLoad");
+    }
+    if (u64 onload = g_game.il2cpp->lookup("JNI_OnLoad")) {
+        u64 v = cpu::call(onload, {jni::vm(), 0});
+        logf("[boot] libil2cpp JNI_OnLoad returned 0x%llx\n", (unsigned long long)(v & 0xffffffff));
+    }
+    if (g_game.cloudkit)
+        if (u64 onload = g_game.cloudkit->lookup("JNI_OnLoad")) cpu::call(onload, {jni::vm(), 0});
+    jni::dump_registered_natives();
+    if (stop_here(opt, "jnionload")) return;
+
+    // ---- M5: UnityPlayer lifecycle ------------------------------------------------------------
+    const u64 env = jni::env(), player = jni::unity_player();
+    u64 initJni = native("initJni"), recreate = native("nativeRecreateGfxState"),
+        surfaceChanged = native("nativeSendSurfaceChangedEvent"), render = native("nativeRender"),
+        inject = native("nativeInjectEvent"), resume = native("nativeResume"), focus = native("nativeFocusChanged"),
+        pause = native("nativePause");
+    if (!initJni || !render) fatal("UnityPlayer natives not found");
+    logf("[boot] initJni...\n");
+    cpu::call(initJni, {env, player, jni::context(), 0});
+    logf("[boot] nativeRecreateGfxState...\n");
+    if (recreate) cpu::call(recreate, {env, player, 0, jni::surface()});
+    if (surfaceChanged) cpu::call(surfaceChanged, {env, player});
+    if (resume) cpu::call(resume, {env, player});
+    if (focus) cpu::call(focus, {env, player, 1});
+    logf("[boot] lifecycle started; entering render loop\n");
+    if (stop_here(opt, "lifecycle")) return;
+
+    // ---- M6: frame loop ------------------------------------------------------------------------
+    s64 stop_frames = -1;
+    if (opt.stop_after.rfind("frames:", 0) == 0) stop_frames = std::atoll(opt.stop_after.c_str() + 7);
+    u64 calls = 0;
+    s64 t0 = clock_now_ns(1), last_report = t0;
+    while (!g_quit.load()) {
+        std::vector<InputEvent> events;
+        {
+            std::lock_guard lk(g_input_mutex);
+            events.swap(g_input);
+        }
+        for (const InputEvent& in : events) {
+            switch (in.kind) {
+            case InputEvent::Touch: {
+                jni::Pointer p{0, in.x, in.y};
+                if (inject) cpu::call(inject, {env, player, jni::motion_event(in.action, 0, &p, 1, clock_now_ns(1)), 0});
+                break;
+            }
+            case InputEvent::Key:
+                if (inject) cpu::call(inject, {env, player, jni::key_event(in.action, in.keycode), 0});
+                break;
+            case InputEvent::Resize:
+                if (surfaceChanged) cpu::call(surfaceChanged, {env, player});
+                break;
+            case InputEvent::Focus:
+                if (focus) cpu::call(focus, {env, player, static_cast<u64>(in.action)});
+                break;
+            }
+        }
+        s64 now = clock_now_ns(1);
+        android::pump_choreographer(now);
+        android::pump_main_looper();
+        u64 keep = cpu::call(render, {env, player});
+        calls++;
+        if ((keep & 0xff) == 0 && calls < 5) logf("[loop] nativeRender returned false\n");
+        if (now - last_report > 5000000000ll) {
+            logf("[loop] %llu nativeRender calls, %llu frames presented (%.1f s)\n", (unsigned long long)calls,
+                 (unsigned long long)gfx::g_frames.load(), (now - t0) / 1e9);
+            last_report = now;
+        }
+        if (stop_frames >= 0 && static_cast<s64>(gfx::g_frames.load()) >= stop_frames) {
+            logf("[boot] presented %llu frames after %.1f s; stopping as requested\n",
+                 (unsigned long long)gfx::g_frames.load(), (clock_now_ns(1) - t0) / 1e9);
+            break;
+        }
+    }
+    if (pause) cpu::call(pause, {env, player});
+}
+
+DWORD WINAPI game_thread(void*) {
+    run_game();
+    finish_game(0);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -196,6 +379,10 @@ int main(int argc, char** argv) {
     CreateDirectoryW(widen(opt.data_dir).c_str(), nullptr);
     log_open(opt.data_dir + "\\debug.log");
     SetUnhandledExceptionFilter(&crash_filter);
+    std::set_terminate(&on_terminate);
+    std::signal(SIGABRT, &on_sigabrt);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler(&on_invalid_parameter);
     logf("[boot] abreloaded_win: game dir %s, data dir %s\n", opt.game_dir.c_str(), opt.data_dir.c_str());
 
     const std::string lib_dir = opt.game_dir + "\\lib\\arm64-v8a";
@@ -213,11 +400,6 @@ int main(int argc, char** argv) {
     imports::register_all();
     jni::init();
 
-    cpu::GuestThread* main_thread = cpu::make_thread(16u << 20);
-    cpu::make_main(main_thread);
-    std::snprintf(main_thread->name, sizeof main_thread->name, "UnityMain");
-    cpu::bind_current(main_thread);
-
     // ---- M1: map + relocate --------------------------------------------------------------
     elf::Module* libmain = load_module(lib_dir, "libmain.so", true);
     g_unity = load_module(lib_dir, "libunity.so", true);
@@ -230,7 +412,8 @@ int main(int argc, char** argv) {
     logf("[link] relocation complete: %d functions and %d data symbols have no implementation yet\n", g_stub_funcs, g_stub_data);
     if (stop_here(opt, "load")) return 0;
 
-    // ---- window + GL (contexts must exist before Unity's EGL calls) ------------------------
+    // ---- window + graphics (must exist before Unity's EGL/Vulkan calls) ----------------------
+    const bool use_vulkan = opt.gfx != "gles";
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, file_exists("libGLESv2.dll") ? "1" : "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) fatal("SDL_Init: %s", SDL_GetError());
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -243,132 +426,104 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    Uint32 wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                    (opt.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    Uint32 wflags = (use_vulkan ? SDL_WINDOW_VULKAN : SDL_WINDOW_OPENGL) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                    (opt.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) | (opt.hidden ? SDL_WINDOW_HIDDEN : 0);
     SDL_Window* win = SDL_CreateWindow("Angry Birds Reloaded", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, opt.width,
                                        opt.height, wflags);
     if (!win) fatal("SDL_CreateWindow: %s", SDL_GetError());
+    gfx::g_window = win;
     {
         int w, h;
-        SDL_GL_GetDrawableSize(win, &w, &h);
+        if (use_vulkan) SDL_Vulkan_GetDrawableSize(win, &w, &h);
+        else SDL_GL_GetDrawableSize(win, &w, &h);
         android::g_width = w;
         android::g_height = h;
     }
-    if (!gfx::create_context_pool(win, 4)) {
+    if (use_vulkan) {
+        if (!vk::init(win)) fatal("could not load the host Vulkan driver (vulkan-1.dll)");
+    } else if (!gfx::create_context_pool(win, 4)) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         if (!gfx::create_context_pool(win, 4)) fatal("could not create an OpenGL ES 3 context");
     }
 
-    // ---- M2: initializers -----------------------------------------------------------------
-    run_initializers(libmain);
-    run_initializers(g_unity);
-    run_initializers(il2cpp);
-    if (cloudkit) run_initializers(cloudkit);
-    if (stop_here(opt, "init")) return 0;
+    // The host main thread only pumps window events (Windows closes windows that stop
+    // responding); the Unity lifecycle runs on its own thread like Android's UnityMain.
+    g_game.opt = opt;
+    g_game.libmain = libmain;
+    g_game.il2cpp = il2cpp;
+    g_game.cloudkit = cloudkit;
+    g_game.use_vulkan = use_vulkan;
+    HANDLE game = CreateThread(nullptr, 8u << 20, &game_thread, nullptr, 0, nullptr);
+    if (!game) fatal("cannot start the game thread");
 
-    // ---- M4: JNI_OnLoad -----------------------------------------------------------------------
-    patch_debugger_wait();
-    if (u64 onload = g_unity->lookup("JNI_OnLoad")) {
-        u64 v = cpu::call(onload, {jni::vm(), 0});
-        logf("[boot] libunity JNI_OnLoad returned 0x%llx\n", (unsigned long long)(v & 0xffffffff));
-    } else {
-        fatal("libunity.so exports no JNI_OnLoad");
-    }
-    if (u64 onload = il2cpp->lookup("JNI_OnLoad")) {
-        u64 v = cpu::call(onload, {jni::vm(), 0});
-        logf("[boot] libil2cpp JNI_OnLoad returned 0x%llx\n", (unsigned long long)(v & 0xffffffff));
-    }
-    if (cloudkit)
-        if (u64 onload = cloudkit->lookup("JNI_OnLoad")) cpu::call(onload, {jni::vm(), 0});
-    jni::dump_registered_natives();
-    if (stop_here(opt, "jnionload")) return 0;
-
-    // ---- M5: UnityPlayer lifecycle ------------------------------------------------------------
-    const u64 env = jni::env(), player = jni::unity_player();
-    u64 initJni = native("initJni"), recreate = native("nativeRecreateGfxState"),
-        surfaceChanged = native("nativeSendSurfaceChangedEvent"), render = native("nativeRender"),
-        inject = native("nativeInjectEvent"), resume = native("nativeResume"), focus = native("nativeFocusChanged"),
-        pause = native("nativePause");
-    if (!initJni || !render) fatal("UnityPlayer natives not found");
-    logf("[boot] initJni...\n");
-    cpu::call(initJni, {env, player, jni::context(), 0});
-    logf("[boot] nativeRecreateGfxState...\n");
-    if (recreate) cpu::call(recreate, {env, player, 0, jni::surface()});
-    if (surfaceChanged) cpu::call(surfaceChanged, {env, player});
-    if (resume) cpu::call(resume, {env, player});
-    if (focus) cpu::call(focus, {env, player, 1});
-    logf("[boot] lifecycle started; entering render loop\n");
-    if (stop_here(opt, "lifecycle")) return 0;
-
-    // ---- M6: frame loop ------------------------------------------------------------------------
-    s64 stop_frames = -1;
-    if (opt.stop_after.rfind("frames:", 0) == 0) stop_frames = std::atoll(opt.stop_after.c_str() + 7);
-    bool running = true, mouse_down = false;
-    u64 calls = 0;
-    s64 t0 = clock_now_ns(1), last_report = t0;
-    while (running) {
+    bool mouse_down = false;
+    const ULONGLONG started = GetTickCount64();
+    while (!g_game_done.load()) {
+        if (opt.dump_after > 0 && GetTickCount64() - started > static_cast<ULONGLONG>(opt.dump_after) * 1000) {
+            cpu::dump_all_threads("--dump-after");
+            logf("[boot] %llu frames presented so far\n", (unsigned long long)gfx::g_frames.load());
+            std::fflush(nullptr);
+            TerminateProcess(GetCurrentProcess(), 4);
+        }
         SDL_Event e;
-        while (SDL_PollEvent(&e)) {
+        if (!SDL_WaitEventTimeout(&e, 16)) continue;
+        do {
+            InputEvent in{};
             switch (e.type) {
-            case SDL_QUIT: running = false; break;
+            case SDL_QUIT:
+                g_quit = true;
+                break;
             case SDL_WINDOWEVENT:
                 if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                     int w, h;
-                    SDL_GL_GetDrawableSize(win, &w, &h);
+                    if (use_vulkan) SDL_Vulkan_GetDrawableSize(win, &w, &h);
+                    else SDL_GL_GetDrawableSize(win, &w, &h);
                     android::g_width = w;
                     android::g_height = h;
-                    if (surfaceChanged) cpu::call(surfaceChanged, {env, player});
-                } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED && focus) {
-                    cpu::call(focus, {env, player, 1});
-                } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST && focus) {
-                    cpu::call(focus, {env, player, 0});
+                    in.kind = InputEvent::Resize;
+                    push_input(in);
+                } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    in.kind = InputEvent::Focus;
+                    in.action = e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED;
+                    push_input(in);
                 }
                 break;
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP:
             case SDL_MOUSEMOTION: {
-                if (e.button.button != SDL_BUTTON_LEFT && e.type != SDL_MOUSEMOTION) break;
+                if (e.type != SDL_MOUSEMOTION && e.button.button != SDL_BUTTON_LEFT) break;
                 if (e.type == SDL_MOUSEMOTION && !mouse_down) break;
-                int action = e.type == SDL_MOUSEBUTTONDOWN ? 0 : e.type == SDL_MOUSEBUTTONUP ? 1 : 2;
+                in.kind = InputEvent::Touch;
+                in.action = e.type == SDL_MOUSEBUTTONDOWN ? 0 : e.type == SDL_MOUSEBUTTONUP ? 1 : 2;
                 mouse_down = e.type == SDL_MOUSEBUTTONDOWN || (mouse_down && e.type == SDL_MOUSEMOTION);
                 int wx = e.type == SDL_MOUSEMOTION ? e.motion.x : e.button.x;
                 int wy = e.type == SDL_MOUSEMOTION ? e.motion.y : e.button.y;
                 int ww, wh;
                 SDL_GetWindowSize(win, &ww, &wh);
-                jni::Pointer p{0, static_cast<float>(wx) * android::g_width / std::max(ww, 1),
-                               static_cast<float>(wy) * android::g_height / std::max(wh, 1)};
-                u64 ev = jni::motion_event(action, 0, &p, 1, clock_now_ns(1));
-                if (inject) cpu::call(inject, {env, player, ev, 0});
+                in.x = static_cast<float>(wx) * android::g_width / std::max(ww, 1);
+                in.y = static_cast<float>(wy) * android::g_height / std::max(wh, 1);
+                push_input(in);
                 break;
             }
             case SDL_KEYDOWN:
-                if (e.key.keysym.sym == SDLK_ESCAPE && inject) cpu::call(inject, {env, player, jni::key_event(0, 4), 0});
-                break;
             case SDL_KEYUP:
-                if (e.key.keysym.sym == SDLK_ESCAPE && inject) cpu::call(inject, {env, player, jni::key_event(1, 4), 0});
+                if (e.key.keysym.sym == SDLK_ESCAPE && !e.key.repeat) {
+                    in.kind = InputEvent::Key;
+                    in.action = e.type == SDL_KEYDOWN ? 0 : 1;
+                    in.keycode = 4;  // AKEYCODE_BACK
+                    push_input(in);
+                }
                 break;
             default: break;
             }
-        }
-        s64 now = clock_now_ns(1);
-        android::pump_choreographer(now);
-        android::pump_main_looper();
-        u64 keep = cpu::call(render, {env, player});
-        calls++;
-        if ((keep & 0xff) == 0) logf("[loop] nativeRender returned false\n");
-        if (now - last_report > 5000000000ll) {
-            logf("[loop] %llu nativeRender calls, %llu frames presented (%.1f s)\n", (unsigned long long)calls,
-                 (unsigned long long)gfx::g_frames.load(), (now - t0) / 1e9);
-            last_report = now;
-        }
-        if (stop_frames >= 0 && static_cast<s64>(gfx::g_frames.load()) >= stop_frames) {
-            logf("[boot] presented %llu frames; stopping as requested\n", (unsigned long long)gfx::g_frames.load());
-            break;
-        }
+        } while (SDL_PollEvent(&e));
+        if (g_quit.load()) break;
     }
-    if (pause) cpu::call(pause, {env, player});
+    g_quit = true;
+    // Give the game thread a moment to pause and flush preferences.
+    WaitForSingleObject(game, 3000);
     jni::flush_prefs();
     logf("[exit] shutting down\n");
     std::fflush(nullptr);
-    ExitProcess(0);
+    ExitProcess(g_exit_code.load());
 }

@@ -16,3 +16,8 @@ extern std::atomic<u64> g_frames;  // eglSwapBuffers count
 bool create_context_pool(SDL_Window* w, int count);
 
 }  // namespace abr::gfx
+
+namespace abr::vk {
+// Load the host Vulkan loader and remember the window for surface creation.
+bool init(SDL_Window* w);
+}  // namespace abr::vk
