@@ -181,3 +181,26 @@ if(MSVC)
 endif()
 add_custom_command(TARGET abreloaded_win POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:abreloaded_win>)
+
+# ---- executable icon ---------------------------------------------------------------
+# Taken from the user's own extracted APK at build time (-DABR_GAME_DIR=..., which
+# build.ps1 fills in from -GameDir or the launcher's saved game folder). The generated
+# .ico lives in the build directory only; without a game folder the exe has no icon.
+set(ABR_GAME_DIR "" CACHE PATH "Extracted Angry Birds Reloaded APK folder (source of the exe icon)")
+set(_abr_icon_png "${ABR_GAME_DIR}/res/mipmap-xxxhdpi-v4/app_icon.png")
+if(MSVC AND ABR_GAME_DIR AND EXISTS "${_abr_icon_png}")
+  enable_language(RC)
+  set(_abr_ico "${CMAKE_BINARY_DIR}/app_icon/app_icon.ico")
+  set(_abr_rc "${CMAKE_BINARY_DIR}/app_icon/app_icon.rc")
+  add_custom_command(OUTPUT "${_abr_ico}"
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_icon.ps1"
+            -Png "${_abr_icon_png}" -Out "${_abr_ico}"
+    DEPENDS "${_abr_icon_png}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_icon.ps1"
+    COMMENT "Generating the executable icon from the game's app_icon.png")
+  file(WRITE "${_abr_rc}" "1 ICON \"app_icon.ico\"\n")
+  set_source_files_properties("${_abr_rc}" PROPERTIES OBJECT_DEPENDS "${_abr_ico}")
+  target_sources(abreloaded_win PRIVATE "${_abr_rc}")
+  message(STATUS "Executable icon: ${_abr_icon_png}")
+else()
+  message(STATUS "Executable icon: none (set ABR_GAME_DIR to an extracted APK folder)")
+endif()

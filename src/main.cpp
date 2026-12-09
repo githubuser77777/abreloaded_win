@@ -662,6 +662,11 @@ int main(int argc, char** argv) {
     // ---- window + graphics (must exist before Unity's EGL/Vulkan calls) ----------------------
     const bool use_vulkan = opt.gfx != "gles";
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, file_exists("libGLESv2.dll") ? "1" : "0");
+    // Use the exe's embedded icon (resource 1, generated from the game's app icon) if present.
+    if (FindResourceW(nullptr, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(14) /* RT_GROUP_ICON */)) {
+        SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON, "1");
+        SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL, "1");
+    }
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO) != 0) fatal("SDL_Init: %s", SDL_GetError());
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);

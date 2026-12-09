@@ -743,6 +743,7 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));  // embedded exe icon, if the build had one
     wc.lpszClassName = L"AbrLauncher";
     RegisterClassExW(&wc);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;

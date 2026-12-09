@@ -50,6 +50,10 @@ CPU mode, and press **START**. The choices are saved in
 title-screen background and logo) is decoded at runtime from your own
 `data.unity3d`; nothing from the game is stored in this repository.
 
+The executable's icon is generated at build time from the same folder's
+`res\mipmap-xxxhdpi-v4\app_icon.png` (`build.ps1 -GameDir <folder>`, or the folder the
+launcher remembered); it is written to `windows\build` only and never committed.
+
 Starting with arguments skips the launcher, e.g.:
 
 ```powershell
