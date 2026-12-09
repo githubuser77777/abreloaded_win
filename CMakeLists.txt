@@ -1,0 +1,122 @@
+# Angry Birds Reloaded -- Windows x64 wrapper.
+#
+# Runs the ARM64 Android libraries (libmain/libunity/libil2cpp) from the
+# user's own extracted APK under the dynarmic A64 JIT. Nothing from the game is
+# built or bundled here. See windows/README.md.
+cmake_minimum_required(VERSION 3.25)
+project(abreloaded_win LANGUAGES C CXX)
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT WIN32)
+  message(FATAL_ERROR "abreloaded_win targets 64-bit Windows (x64) only")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+endif()
+
+include(FetchContent)
+set(FETCHCONTENT_QUIET OFF)
+if(POLICY CMP0169)
+  cmake_policy(SET CMP0169 OLD) # allow FetchContent_Populate for header-only Boost
+endif()
+
+# ---- Boost (headers only; dynarmic needs icl + variant) ---------------------
+# CMake 4 removed FindBoost, so expose the extracted headers through a tiny
+# BoostConfig.cmake that defines Boost::boost / Boost::headers.
+FetchContent_Declare(boost_headers
+  URL https://github.com/boostorg/boost/releases/download/boost-1.87.0/boost-1.87.0-b2-nodocs.tar.xz
+  URL_HASH SHA256=3abd7a51118a5dd74673b25e0a3f0a4ab1752d8d618f4b8cea84a603aeecc680
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_GetProperties(boost_headers)
+if(NOT boost_headers_POPULATED)
+  FetchContent_Populate(boost_headers)
+endif()
+set(ABR_BOOST_SHIM_DIR "${CMAKE_BINARY_DIR}/boost-shim")
+file(WRITE "${ABR_BOOST_SHIM_DIR}/BoostConfig.cmake"
+"set(Boost_FOUND TRUE)
+set(Boost_VERSION 1.87.0)
+set(Boost_INCLUDE_DIRS \"${boost_headers_SOURCE_DIR}\")
+if(NOT TARGET Boost::headers)
+  add_library(Boost::headers INTERFACE IMPORTED GLOBAL)
+  set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES \"${boost_headers_SOURCE_DIR}\")
+endif()
+if(NOT TARGET Boost::boost)
+  add_library(Boost::boost INTERFACE IMPORTED GLOBAL)
+  set_target_properties(Boost::boost PROPERTIES INTERFACE_LINK_LIBRARIES Boost::headers)
+endif()
+")
+file(WRITE "${ABR_BOOST_SHIM_DIR}/BoostConfigVersion.cmake"
+"set(PACKAGE_VERSION 1.87.0)
+set(PACKAGE_VERSION_COMPATIBLE TRUE)
+")
+set(Boost_DIR "${ABR_BOOST_SHIM_DIR}" CACHE PATH "" FORCE)
+
+# ---- dynarmic (A64 frontend, x64 backend) ----------------------------------
+set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
+set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
+FetchContent_Declare(dynarmic
+  GIT_REPOSITORY https://github.com/azahar-emu/dynarmic.git
+  GIT_TAG a46601580d5512d324104f985b5f0209dc980ddc
+  GIT_SUBMODULES externals/fmt externals/mcl externals/robin-map externals/xbyak
+                 externals/zycore externals/zydis
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(dynarmic)
+
+# ---- SDL2 (window, GLES context, input, audio) -----------------------------
+set(SDL_SHARED ON CACHE BOOL "" FORCE)
+set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+set(SDL_TEST OFF CACHE BOOL "" FORCE)
+set(SDL2_DISABLE_SDL2MAIN ON CACHE BOOL "" FORCE)
+FetchContent_Declare(SDL2
+  GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+  GIT_TAG 5d249570393f7a37e037abf22cd6012a4cc56a71 # release-2.32.10
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(SDL2)
+
+# ---- zlib (guest inflate* imports are bridged to it) -----------------------
+set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(zlib
+  GIT_REPOSITORY https://github.com/madler/zlib.git
+  GIT_TAG 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf # v1.3.1
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(zlib)
+
+# ---- Khronos GLES/EGL headers (types/prototypes for the GLES bridge) -------
+set(ABR_KHR_DIR "${CMAKE_BINARY_DIR}/khronos")
+set(ABR_GL_REG "https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/6af574a14089ccfee87efe230ebcdd8742859813")
+set(ABR_EGL_REG "https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/aa39a34729e6d20b0b982e279c351976a5c91075")
+function(abr_fetch_header base hdr)
+  if(NOT EXISTS "${ABR_KHR_DIR}/${hdr}")
+    file(DOWNLOAD "${base}/api/${hdr}" "${ABR_KHR_DIR}/${hdr}" STATUS st TLS_VERIFY ON)
+    list(GET st 0 rc)
+    if(NOT rc EQUAL 0)
+      file(REMOVE "${ABR_KHR_DIR}/${hdr}")
+      message(FATAL_ERROR "Failed to download ${hdr}: ${st}")
+    endif()
+  endif()
+endfunction()
+foreach(hdr IN ITEMS GLES3/gl32.h GLES3/gl3platform.h GLES2/gl2ext.h GLES2/gl2platform.h)
+  abr_fetch_header("${ABR_GL_REG}" "${hdr}")
+endforeach()
+foreach(hdr IN ITEMS KHR/khrplatform.h EGL/egl.h EGL/eglplatform.h EGL/eglext.h)
+  abr_fetch_header("${ABR_EGL_REG}" "${hdr}")
+endforeach()
+
+# ---- wrapper ---------------------------------------------------------------
+file(GLOB ABR_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+add_executable(abreloaded_win ${ABR_SOURCES})
+target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
+target_compile_definitions(abreloaded_win PRIVATE
+  NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi)
+if(MSVC)
+  target_compile_options(abreloaded_win PRIVATE /W3 /utf-8 /permissive- /Zc:preprocessor /bigobj)
+  target_link_options(abreloaded_win PRIVATE /STACK:16777216)
+endif()
+add_custom_command(TARGET abreloaded_win POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:abreloaded_win>)
