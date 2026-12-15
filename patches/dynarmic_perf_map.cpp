@@ -1,5 +1,5 @@
 /* Replacement for dynarmic's backend/x64/perf_map.cpp (copied over it at configure time by
- * windows/CMakeLists.txt). Upstream only implements perf maps on Linux; this version forwards
+ * CMakeLists.txt). Upstream only implements perf maps on Linux; this version forwards
  * block registrations to an optional hook so the wrapper's --profile can attribute samples in
  * JIT code to guest addresses. With no hook installed it does nothing.
  *

@@ -1,8 +1,24 @@
-# abreloaded_win: Windows x64 wrapper
+# abreloaded_win: Angry Birds Reloaded on Windows
 
 Runs the **ARM64 Android build of Angry Birds Reloaded 4.9.28163** (Unity
 6000.0.77f1, IL2CPP) on 64-bit Windows from your own extracted APK. Nothing from
-the game is included in this repository or produced by the build.
+the game is included in this repository, in the release downloads, or produced by
+the build.
+
+> Not affiliated with or endorsed by Rovio Entertainment or Unity. You need your
+> own legally obtained copy of the game's Android APK.
+
+## Quick start
+
+1. Download `abreloaded_win-<version>-windows-x64.zip` from
+   [Releases](../../releases) and unzip it anywhere.
+2. Extract the game's APK (it is a zip archive) to a folder.
+3. Double-click `abreloaded_win.exe`, choose that folder in the launcher, and press
+   **START**.
+
+The first launch takes about 15 seconds to reach the title screen.
+
+## How it works
 
 The Android libraries are ARM64-only, so the wrapper executes them under the
 [dynarmic](https://github.com/azahar-emu/dynarmic) A64 JIT and supplies the
@@ -22,28 +38,34 @@ whose host implementations are generated from C++ signatures (`abi.h`).
 
 ## Requirements
 
-* Windows 10/11 x64 with a Vulkan 1.1 capable GPU driver.
+To play: Windows 10/11 x64 with a Vulkan 1.1 capable GPU driver. Release builds
+link the C++ runtime statically, so no redistributable is needed.
+
+To build:
+
 * Visual Studio 2022 or newer with the *Desktop development with C++* workload
   (MSVC, Windows SDK, CMake and Ninja are used from it), plus Git.
 * Internet access on the first configure: CMake downloads dynarmic, SDL2, zlib,
-  Boost headers, Vulkan-Headers and the Khronos GLES/EGL headers at pinned
-  revisions.
+  astc-encoder, lz4, Boost headers, Vulkan-Headers and the Khronos GLES/EGL headers
+  at pinned revisions (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Build
 
 From the repository root in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\build.ps1
+powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The executable is `windows\build\abreloaded_win.exe` (with `SDL2.dll` beside it).
-`-Config Release` or `-Clean` can be passed to the script.
+The executable is `build\abreloaded_win.exe` (with `SDL2.dll` beside it).
+`-Config Release` or `-Clean` can be passed to the script. `build.ps1 -Release`
+makes the distributable zip in `build\dist`: a separate Release build with a
+static runtime and no game icon, packaged with the license texts.
 
 ## Run
 
 Extract the APK (it is a zip archive) to a folder. Double-click
-`windows\build\abreloaded_win.exe` (or start it without arguments) to open the
+`build\abreloaded_win.exe` (or start it without arguments) to open the
 launcher: pick the game folder once, choose the window size, frame rate, VSync and
 CPU mode, and press **START**. The choices are saved in
 `%LOCALAPPDATA%\abreloaded_win\launcher.ini`. The launcher's header artwork (the
@@ -52,12 +74,12 @@ title-screen background and logo) is decoded at runtime from your own
 
 The executable's icon is generated at build time from the same folder's
 `res\mipmap-xxxhdpi-v4\app_icon.png` (`build.ps1 -GameDir <folder>`, or the folder the
-launcher remembered); it is written to `windows\build` only and never committed.
+launcher remembered); it is written to `build` only and never committed.
 
 Starting with arguments skips the launcher, e.g.:
 
 ```powershell
-windows\build\abreloaded_win.exe --game-dir C:\Games\Angry-Birds-Reloaded-v4.9.28163
+build\abreloaded_win.exe --game-dir C:\Games\Angry-Birds-Reloaded-v4.9.28163
 ```
 
 The folder must contain `lib\arm64-v8a\libmain.so`, `libunity.so`,
@@ -162,6 +184,6 @@ Not done yet:
 points. After a configure, regenerate them with:
 
 ```powershell
-python windows\tools\gen_gl_funcs.py windows\build\khronos
-python windows\tools\gen_vk_funcs.py windows\build\_deps\vulkan_headers-src\include
+python tools\gen_gl_funcs.py build\khronos
+python tools\gen_vk_funcs.py build\_deps\vulkan_headers-src\include
 ```

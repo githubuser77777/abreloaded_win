@@ -194,6 +194,10 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--height") o.height = std::atoi(next().c_str());
         else if (a == "--fullscreen") o.fullscreen = true;
         else if (a == "--help" || a == "-h") return false;
+        else if (a == "--version") {
+            std::printf("abreloaded_win %s\n", ABR_VERSION);
+            std::exit(0);
+        }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return false;
@@ -629,7 +633,7 @@ int main(int argc, char** argv) {
     std::signal(SIGABRT, &on_sigabrt);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     _set_invalid_parameter_handler(&on_invalid_parameter);
-    logf("[boot] abreloaded_win: game dir %s, data dir %s\n", opt.game_dir.c_str(), opt.data_dir.c_str());
+    logf("[boot] abreloaded_win %s: game dir %s, data dir %s\n", ABR_VERSION, opt.game_dir.c_str(), opt.data_dir.c_str());
 
     const std::string lib_dir = opt.game_dir + "\\lib\\arm64-v8a";
     if (!file_exists(opt.game_dir + "\\assets\\bin\\Data\\data.unity3d"))

@@ -1,14 +1,22 @@
 # Configure and build the Windows wrapper with MSVC + Ninja.
-# Usage: powershell -ExecutionPolicy Bypass -File windows\build.ps1 [-Config RelWithDebInfo|Debug|Release] [-Clean]
+# Usage: powershell -ExecutionPolicy Bypass -File build.ps1 [-Config RelWithDebInfo|Debug|Release] [-Clean]
 #        [-GameDir <extracted APK folder>]   (source of the exe icon; defaults to the launcher's saved folder)
+#        build.ps1 -Release                  distributable build: static runtime, no game icon,
+#                                            zipped with licenses into build\dist (tools\package_release.ps1)
 param(
     [string]$Config = "RelWithDebInfo",
     [switch]$Clean,
-    [string]$GameDir = ""
+    [string]$GameDir = "",
+    [switch]$Release
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $build = Join-Path $root "build"
+if ($Release) {
+    # Separate tree; it must not pick up the game icon (Rovio's artwork is not redistributable).
+    $build = Join-Path $root "build\release"
+    $Config = "Release"
+}
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -22,7 +30,7 @@ if ($Clean -and (Test-Path $build)) { Remove-Item -Recurse -Force $build }
 
 # The exe icon comes from the user's own game files (never committed). Use -GameDir, or the
 # folder the launcher remembered in %LOCALAPPDATA%\abreloaded_win\launcher.ini.
-if (-not $GameDir) {
+if (-not $GameDir -and -not $Release) {
     $ini = Join-Path $env:LOCALAPPDATA "abreloaded_win\launcher.ini"
     if (Test-Path $ini) {
         $line = Get-Content $ini | Where-Object { $_ -match '^\s*GameDir\s*=' } | Select-Object -First 1
@@ -30,9 +38,14 @@ if (-not $GameDir) {
     }
 }
 $iconArg = ""
-if ($GameDir) { $iconArg = " -DABR_GAME_DIR=`"$($GameDir -replace '\\', '/')`"" }
+if ($Release) { $iconArg = " -DABR_GAME_DIR= -DABR_STATIC_CRT=ON" }
+elseif ($GameDir) { $iconArg = " -DABR_GAME_DIR=`"$($GameDir -replace '\\', '/')`"" }
 
 $cmd = "call `"$vcvars`" >nul && cmake -S `"$root`" -B `"$build`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=$Config$iconArg && cmake --build `"$build`""
 & $env:ComSpec /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 Write-Host "Built: $build\abreloaded_win.exe"
+if ($Release) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "tools\package_release.ps1") -BuildDir $build
+    if ($LASTEXITCODE -ne 0) { throw "packaging failed ($LASTEXITCODE)" }
+}

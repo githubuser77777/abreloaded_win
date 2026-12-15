@@ -2,9 +2,17 @@
 #
 # Runs the ARM64 Android libraries (libmain/libunity/libil2cpp) from the
 # user's own extracted APK under the dynarmic A64 JIT. Nothing from the game is
-# built or bundled here. See windows/README.md.
+# built or bundled here. See README.md.
 cmake_minimum_required(VERSION 3.25)
-project(abreloaded_win LANGUAGES C CXX)
+project(abreloaded_win VERSION 1.0.0 LANGUAGES C CXX)
+
+# Release builds link the C/C++ runtime statically so the exe runs without the Visual C++
+# redistributable. Applied to every fetched dependency too (CMP0091 forced on for them).
+option(ABR_STATIC_CRT "Link the MSVC runtime statically" OFF)
+if(ABR_STATIC_CRT)
+  set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT WIN32)
   message(FATAL_ERROR "abreloaded_win targets 64-bit Windows (x64) only")
@@ -170,7 +178,7 @@ file(GLOB ABR_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 add_executable(abreloaded_win ${ABR_SOURCES})
 target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}"
   "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(abreloaded_win PRIVATE
+target_compile_definitions(abreloaded_win PRIVATE ABR_VERSION="${PROJECT_VERSION}"
   NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi
   mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static abr_lz4 comctl32 gdiplus dwmapi uxtheme)

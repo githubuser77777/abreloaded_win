@@ -21,7 +21,7 @@ namespace abr {
 
 namespace {
 
-// JIT block map filled through dynarmic's perf-map hook (windows/patches/dynarmic_perf_map.cpp).
+// JIT block map filled through dynarmic's perf-map hook (patches/dynarmic_perf_map.cpp).
 struct JitBlock {
     uintptr_t end;
     u64 guest_pc;      // 0 for dynarmic's own helper routines
