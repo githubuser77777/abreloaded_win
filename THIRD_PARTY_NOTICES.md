@@ -1,6 +1,6 @@
 # Third-party notices
 
-`abreloaded_win.exe` statically links the libraries below; `SDL2.dll` is SDL2 itself.
+`abreloaded_win.exe` statically links the libraries below (including SDL2).
 They are downloaded at configure time (CMake FetchContent, pinned commits) and are not
 part of this repository. Release zips include each license text in `licenses/`.
 

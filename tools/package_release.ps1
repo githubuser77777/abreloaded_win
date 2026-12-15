@@ -1,5 +1,5 @@
 # Packages a -Release build into build\dist\abreloaded_win-<version>-windows-x64.zip:
-# the exe, SDL2.dll, the project's LICENSE/README/THIRD_PARTY_NOTICES and the license
+# the exe (SDL2 is linked in), the project's LICENSE/README/THIRD_PARTY_NOTICES and the license
 # texts of every library compiled into the binary. Called by build.ps1 -Release.
 param([Parameter(Mandatory = $true)][string]$BuildDir)
 $ErrorActionPreference = "Stop"
@@ -12,7 +12,7 @@ $stage = Join-Path $root "build\dist\$name"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force (Join-Path $stage "licenses") | Out-Null
 
-Copy-Item (Join-Path $BuildDir "abreloaded_win.exe"), (Join-Path $BuildDir "SDL2.dll") $stage
+Copy-Item (Join-Path $BuildDir "abreloaded_win.exe") $stage
 Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE.txt")
 Copy-Item (Join-Path $root "README.md") (Join-Path $stage "README.md")
 Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.md") (Join-Path $stage "THIRD_PARTY_NOTICES.md")
@@ -51,5 +51,6 @@ if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 Set-Content -Path "$zip.sha256" -Value "$hash  $name.zip" -Encoding ascii
+Copy-Item (Join-Path $BuildDir "abreloaded_win.exe") (Join-Path $root "build\dist\abreloaded_win-$version-windows-x64.exe")
 Write-Host "Packaged: $zip"
 Write-Host "SHA-256:  $hash"

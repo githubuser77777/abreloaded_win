@@ -4,7 +4,7 @@
 # user's own extracted APK under the dynarmic A64 JIT. Nothing from the game is
 # built or bundled here. See README.md.
 cmake_minimum_required(VERSION 3.25)
-project(abreloaded_win VERSION 1.0.0 LANGUAGES C CXX)
+project(abreloaded_win VERSION 1.0.1 LANGUAGES C CXX)
 
 # Release builds link the C/C++ runtime statically so the exe runs without the Visual C++
 # redistributable. Applied to every fetched dependency too (CMP0091 forced on for them).
@@ -95,8 +95,9 @@ if(NOT _abr_patched STREQUAL _abr_src)
 endif()
 
 # ---- SDL2 (window, GLES context, input, audio) -----------------------------
-set(SDL_SHARED ON CACHE BOOL "" FORCE)
-set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+# Linked statically (zlib license) so abreloaded_win.exe is the only file needed.
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
 set(SDL2_DISABLE_SDL2MAIN ON CACHE BOOL "" FORCE)
 FetchContent_Declare(SDL2
@@ -180,15 +181,13 @@ target_include_directories(abreloaded_win PRIVATE src "${ABR_KHR_DIR}" "${zlib_S
   "${vulkan_headers_SOURCE_DIR}/include")
 target_compile_definitions(abreloaded_win PRIVATE ABR_VERSION="${PROJECT_VERSION}"
   NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
-target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2 zlibstatic synchronization ws2_32 shlwapi
+target_link_libraries(abreloaded_win PRIVATE dynarmic SDL2::SDL2-static zlibstatic synchronization ws2_32 shlwapi
   mfplat mfreadwrite mfuuid ole32 dbghelp winmm astcdec-avx2-static abr_lz4 comctl32 gdiplus dwmapi uxtheme)
 if(MSVC)
   target_compile_options(abreloaded_win PRIVATE /W3 /utf-8 /permissive- /Zc:preprocessor /bigobj)
   target_link_options(abreloaded_win PRIVATE /STACK:16777216
     "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
 endif()
-add_custom_command(TARGET abreloaded_win POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:abreloaded_win>)
 
 # ---- executable icon ---------------------------------------------------------------
 # Taken from the user's own extracted APK at build time (-DABR_GAME_DIR=..., which

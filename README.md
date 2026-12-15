@@ -10,8 +10,9 @@ the build.
 
 ## Quick start
 
-1. Download `abreloaded_win-<version>-windows-x64.zip` from
-   [Releases](../../releases) and unzip it anywhere.
+1. Download `abreloaded_win-<version>-windows-x64.exe` from
+   [Releases](../../releases). It is a single self-contained file. The `.zip`
+   has the same exe plus the license texts.
 2. Extract the game's APK (it is a zip archive) to a folder.
 3. Double-click `abreloaded_win.exe`, choose that folder in the launcher, and press
    **START**.
@@ -57,7 +58,7 @@ From the repository root in PowerShell:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The executable is `build\abreloaded_win.exe` (with `SDL2.dll` beside it).
+The executable is `build\abreloaded_win.exe`; it is self-contained (SDL2 is linked in).
 `-Config Release` or `-Clean` can be passed to the script. `build.ps1 -Release`
 makes the distributable zip in `build\dist`: a separate Release build with a
 static runtime and no game icon, packaged with the license texts.
