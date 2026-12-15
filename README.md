@@ -101,10 +101,6 @@ directory. The game files are only read, never modified. Saves, preferences, ext
 il2cpp metadata, unpacked APKs and `debug.log` go to `%LOCALAPPDATA%\abreloaded_win`
 (`--data-dir` changes this).
 
-`libAPKVISION.so` is **not** part of the official game; it is typically added by
-APK repack sites. The wrapper never loads it (or unpacks it from an APK) and warns
-when it is present in a folder.
-
 ### Controls
 
 | Input | Action |
