@@ -2,7 +2,7 @@
 
 `abreloaded_win.exe` statically links the libraries below (including SDL2).
 They are downloaded at configure time (CMake FetchContent, pinned commits) and are not
-part of this repository. Release zips include each license text in `licenses/`.
+part of this repository. The release executable embeds each license text; print them with `abreloaded_win.exe --licenses`.
 
 | Library | Use | License |
 | --- | --- | --- |

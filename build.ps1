@@ -1,8 +1,8 @@
 # Configure and build the Windows wrapper with MSVC + Ninja.
 # Usage: powershell -ExecutionPolicy Bypass -File build.ps1 [-Config RelWithDebInfo|Debug|Release] [-Clean]
-#        [-GameDir <extracted APK folder>]   (source of the exe icon; defaults to the launcher's saved folder)
+#        [-GameDir <game .apk or extracted APK folder>]   (source of the exe icon; defaults to the launcher's saved game)
 #        build.ps1 -Release                  distributable build: static runtime, no game icon,
-#                                            zipped with licenses into build\dist (tools\package_release.ps1)
+#                                            copied with its .sha256 into build\dist (tools\package_release.ps1)
 param(
     [string]$Config = "RelWithDebInfo",
     [switch]$Clean,
@@ -29,7 +29,7 @@ if (-not (Test-Path $ninja)) { $ninja = "ninja" }
 if ($Clean -and (Test-Path $build)) { Remove-Item -Recurse -Force $build }
 
 # The exe icon comes from the user's own game files (never committed). Use -GameDir, or the
-# folder the launcher remembered in %LOCALAPPDATA%\abreloaded_win\launcher.ini.
+# game the launcher remembered in %LOCALAPPDATA%\abreloaded_win\launcher.ini.
 if (-not $GameDir -and -not $Release) {
     $ini = Join-Path $env:LOCALAPPDATA "abreloaded_win\launcher.ini"
     if (Test-Path $ini) {

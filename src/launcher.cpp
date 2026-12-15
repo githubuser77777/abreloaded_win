@@ -6,6 +6,7 @@
 // bundle, its LZ4 blocks are decompressed and the ASTC data decoded with astc-encoder.
 // Nothing from the game is stored in this repository; without the files the header falls
 // back to a plain gradient.
+#include "apk.h"
 #include "common.h"
 
 #include <windows.h>
@@ -13,6 +14,7 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <shobjidl.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -24,10 +26,12 @@ using std::min;
 
 #include <astcenc.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace abr {
@@ -80,12 +84,15 @@ bool lz4_block(const u8* src, size_t n, u8* dst, size_t cap) {
     return op == cap;
 }
 
-// Reads [offset, offset+size) of a named node from a UnityFS bundle.
-bool read_bundle_node(const std::wstring& path, const char* node, u64 offset, u64 size, std::vector<u8>& out) {
+// Reads [offset, offset+size) of a named node from a UnityFS bundle stored at
+// [base, base+length) of `path` (length 0: the whole file), e.g. uncompressed inside an APK.
+bool read_bundle_node(const std::wstring& path, u64 base, u64 length, const char* node, u64 offset, u64 size,
+                      std::vector<u8>& out) {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return false;
     std::unique_ptr<FILE, int (*)(FILE*)> guard(f, &std::fclose);
     u8 hdr[256];
+    _fseeki64(f, static_cast<s64>(base), SEEK_SET);
     size_t got = std::fread(hdr, 1, sizeof hdr, f);
     if (got < 64 || std::memcmp(hdr, "UnityFS", 8) != 0) return false;
     size_t pos = 8;
@@ -97,10 +104,10 @@ bool read_bundle_node(const std::wstring& path, const char* node, u64 offset, u6
     pos += 20;
     if (version >= 7) pos = (pos + 15) & ~size_t(15);
     _fseeki64(f, 0, SEEK_END);
-    s64 total = _ftelli64(f);
+    s64 total = length ? static_cast<s64>(length) : _ftelli64(f);
     s64 info_off = (flags & 0x80) ? total - csz : static_cast<s64>(pos);
     std::vector<u8> cinfo(csz), info(usz);
-    _fseeki64(f, info_off, SEEK_SET);
+    _fseeki64(f, static_cast<s64>(base) + info_off, SEEK_SET);
     if (std::fread(cinfo.data(), 1, csz, f) != csz) return false;
     switch (flags & 0x3f) {
     case 0: info = cinfo; break;
@@ -148,7 +155,7 @@ bool read_bundle_node(const std::wstring& path, const char* node, u64 offset, u6
         if (lo < hi) {
             cbuf.resize(b.csize);
             ubuf.resize(b.usize);
-            _fseeki64(f, coff, SEEK_SET);
+            _fseeki64(f, static_cast<s64>(base) + coff, SEEK_SET);
             if (std::fread(cbuf.data(), 1, b.csize, f) != b.csize) return false;
             if ((b.flags & 0x3f) == 0) ubuf = cbuf;
             else if (!lz4_block(cbuf.data(), b.csize, ubuf.data(), b.usize)) return false;
@@ -193,10 +200,21 @@ Image decode_rows(const std::vector<u8>& astc, int top, int bottom) {
     return img;
 }
 
-bool load_artwork(const std::wstring& game_dir, Image& bg, Image& logo) {
+// `game` is an extracted folder or an .apk (whose data.unity3d is stored uncompressed).
+bool load_artwork(const std::wstring& game, bool is_apk, Image& bg, Image& logo) {
     std::vector<u8> astc;
-    if (!read_bundle_node(game_dir + L"\\assets\\bin\\Data\\data.unity3d", kAtlasNode, kAtlasOffset, kAtlasSize, astc))
+    if (is_apk) {
+        std::vector<apk::Entry> entries;
+        std::string err;
+        if (!apk::list(game, entries, err)) return false;
+        const apk::Entry* e = apk::find(entries, "assets/bin/Data/data.unity3d");
+        if (!e || e->method != 0 ||
+            !read_bundle_node(game, e->data_offset, e->usize, kAtlasNode, kAtlasOffset, kAtlasSize, astc))
+            return false;
+    } else if (!read_bundle_node(game + L"\\assets\\bin\\Data\\data.unity3d", 0, 0, kAtlasNode, kAtlasOffset, kAtlasSize,
+                                 astc)) {
         return false;
+    }
     bg = decode_rows(astc, kBgTop, kBgBottom);
     logo = decode_rows(astc, kLogoTop, kLogoBottom);
     return bg.w && logo.w;
@@ -284,8 +302,35 @@ bool is_game_dir(const std::wstring& d) {
            GetFileAttributesW((d + L"\\assets\\bin\\Data\\data.unity3d").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// What the "Game" field points at: an extracted folder or an .apk file.
+struct Source {
+    bool is_apk = false, ok = false, unpacked = false;
+    u64 unpack_bytes = 0;
+    std::wstring error;
+};
+
+Source probe(const std::wstring& path, const std::wstring& data_dir) {
+    Source s;
+    if (path.empty()) return s;
+    if (apk::is_apk_path(path)) {
+        s.is_apk = true;
+        apk::Info info;
+        std::string err;
+        s.ok = apk::check(path, info, err);
+        s.unpack_bytes = info.unpacked_bytes;
+        s.unpacked = s.ok && apk::is_unpacked(data_dir, path);
+        if (!s.ok) s.error = widen(err);
+        return s;
+    }
+    s.ok = is_game_dir(path);
+    if (!s.ok) s.error = L"lib\\arm64-v8a\\libunity.so or assets\\bin\\Data not found here";
+    return s;
+}
+
 // ---- window ---------------------------------------------------------------------------------
 enum : int { IdGameDir = 100, IdBrowse, IdResolution, IdFullscreen, IdFps, IdVsync, IdAccurate, IdStart, IdTheme };
+enum : int { IdPickApk = 200, IdPickFolder };
+enum : UINT { WmUnpackProgress = WM_APP + 1, WmUnpackDone };
 
 constexpr int kClientW = 520, kClientH = 596, kHeaderH = 190, kMargin = 22;
 
@@ -317,6 +362,13 @@ struct State {
     std::vector<CheckLabel> labels;
     UINT dpi = 96;
     bool hover = false, started = false, valid = false;
+    Source src;
+    // APK unpacking (runs on a worker thread when START is pressed for a not-yet-unpacked APK).
+    std::thread unpacker;
+    std::atomic<bool> cancel{false};
+    bool unpacking = false;
+    int unpack_permille = 0;
+    std::wstring unpacked_dir, unpack_error;
 };
 State* g = nullptr;
 
@@ -330,13 +382,26 @@ void refresh_artwork() {
     g->bg.reset();
     g->logo.reset();
     g->icon.reset();
-    if (!is_game_dir(g->s.game_dir)) return;
+    if (!g->src.ok) return;
     Image bg, logo;
-    if (load_artwork(g->s.game_dir, bg, logo)) {
+    if (load_artwork(g->s.game_dir, g->src.is_apk, bg, logo)) {
         g->bg = to_bitmap(bg);
         g->logo = to_bitmap(logo);
     }
-    g->icon.reset(Gdiplus::Bitmap::FromFile((g->s.game_dir + L"\\res\\mipmap-xxxhdpi-v4\\app_icon.png").c_str()));
+    if (g->src.is_apk) {
+        std::vector<u8> png;
+        if (apk::read_entry(g->s.game_dir, "res/mipmap-xxxhdpi-v4/app_icon.png", png)) {
+            if (IStream* stream = SHCreateMemStream(png.data(), static_cast<UINT>(png.size()))) {
+                std::unique_ptr<Gdiplus::Bitmap> tmp(Gdiplus::Bitmap::FromStream(stream));
+                if (tmp && tmp->GetLastStatus() == Gdiplus::Ok)  // copy so the stream can be released
+                    g->icon.reset(tmp->Clone(0, 0, tmp->GetWidth(), tmp->GetHeight(), PixelFormat32bppARGB));
+                tmp.reset();
+                stream->Release();
+            }
+        }
+    } else {
+        g->icon.reset(Gdiplus::Bitmap::FromFile((g->s.game_dir + L"\\res\\mipmap-xxxhdpi-v4\\app_icon.png").c_str()));
+    }
     if (g->icon && g->icon->GetLastStatus() == Gdiplus::Ok) {
         HICON hi = nullptr;
         if (g->icon->GetHICON(&hi) == Gdiplus::Ok) {
@@ -351,8 +416,12 @@ void update_state() {
     GetWindowTextW(g->edit, buf, static_cast<int>(std::size(buf)));
     g->s.game_dir = buf;
     while (!g->s.game_dir.empty() && (g->s.game_dir.back() == L'\\' || g->s.game_dir.back() == L'/')) g->s.game_dir.pop_back();
-    g->valid = is_game_dir(g->s.game_dir);
-    EnableWindow(g->start, g->valid);
+    if (g->s.game_dir.size() >= 2 && g->s.game_dir.front() == L'"' && g->s.game_dir.back() == L'"')  // pasted "Copy as path"
+        g->s.game_dir = g->s.game_dir.substr(1, g->s.game_dir.size() - 2);
+    g->src = probe(g->s.game_dir, g->data_dir);
+    g->valid = g->src.ok;
+    g->unpacked_dir.clear();
+    EnableWindow(g->start, g->valid && !g->unpacking);
     EnableWindow(g->res, !g->s.fullscreen);
     refresh_artwork();
     InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -465,10 +534,24 @@ void paint(HDC dc) {
         SetTextColor(mem, c);
         TextOutW(mem, S(x), S(y), t, static_cast<int>(wcslen(t)));
     };
-    text(kMargin, 208, L"Game folder (extracted APK)", g->bold, p.label);
-    if (g->s.game_dir.empty()) text(kMargin, 264, L"Choose the folder you extracted the APK to.", g->font, p.muted);
-    else if (g->valid) text(kMargin, 264, L"\u2714 Game files found", g->font, p.ok);
-    else text(kMargin, 264, L"\u2716 lib\\arm64-v8a\\libunity.so or assets\\bin\\Data not found here", g->font, p.err);
+    text(kMargin, 208, L"Game (APK file or extracted folder)", g->bold, p.label);
+    if (g->unpacking) {
+        wchar_t buf[160];
+        std::swprintf(buf, 160, L"Unpacking the APK (first start only)\u2026 %d%%", g->unpack_permille / 10);
+        text(kMargin, 264, buf, g->font, p.muted);
+    } else if (!g->unpack_error.empty()) {
+        text(kMargin, 264, (L"\u2716 Unpacking failed: " + g->unpack_error).c_str(), g->font, p.err);
+    } else if (g->s.game_dir.empty()) {
+        text(kMargin, 264, L"Choose the game's .apk, or a folder you extracted it to.", g->font, p.muted);
+    } else if (g->valid && g->src.is_apk && !g->src.unpacked) {
+        wchar_t buf[160];
+        std::swprintf(buf, 160, L"\u2714 APK found (unpacks once on first start, %.1f GB)", g->src.unpack_bytes / 1e9);
+        text(kMargin, 264, buf, g->font, p.ok);
+    } else if (g->valid) {
+        text(kMargin, 264, g->src.is_apk ? L"\u2714 APK ready" : L"\u2714 Game files found", g->font, p.ok);
+    } else {
+        text(kMargin, 264, (L"\u2716 " + g->src.error).c_str(), g->font, p.err);
+    }
     text(kMargin, 290, L"Window size", g->bold, p.label);
     text(kMargin, 354, L"Frame rate", g->bold, p.label);
     text(kMargin, 416, L"Emulation", g->bold, p.label);
@@ -587,18 +670,26 @@ LRESULT CALLBACK start_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
     return DefSubclassProc(h, m, wp, lp);
 }
 
-void browse() {
+void pick(bool folder) {
     IFileOpenDialog* dlg = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
     DWORD opts = 0;
     dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dlg->SetTitle(L"Select the extracted Angry Birds Reloaded APK folder");
+    if (folder) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        dlg->SetTitle(L"Select the extracted Angry Birds Reloaded APK folder");
+    } else {
+        const COMDLG_FILTERSPEC types[] = {{L"Android package (*.apk)", L"*.apk"}, {L"All files", L"*.*"}};
+        dlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dlg->SetFileTypes(2, types);
+        dlg->SetTitle(L"Select the Angry Birds Reloaded .apk");
+    }
     if (SUCCEEDED(dlg->Show(g->hwnd))) {
         IShellItem* item = nullptr;
         if (SUCCEEDED(dlg->GetResult(&item))) {
             PWSTR path = nullptr;
             if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                g->unpack_error.clear();
                 SetWindowTextW(g->edit, path);
                 CoTaskMemFree(path);
             }
@@ -606,6 +697,65 @@ void browse() {
         }
     }
     dlg->Release();
+}
+
+// Browse… offers both kinds of game source.
+void browse() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IdPickApk, L"Choose .apk file\u2026");
+    AppendMenuW(menu, MF_STRING, IdPickFolder, L"Choose extracted folder\u2026");
+    RECT r;
+    GetWindowRect(g->browse, &r);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, r.right, r.bottom, 0,
+                             g->hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == IdPickApk) pick(false);
+    else if (cmd == IdPickFolder) pick(true);
+}
+
+void set_busy(bool busy) {
+    g->unpacking = busy;
+    for (HWND h : {g->edit, g->browse, g->res, g->full, g->fps, g->vsync, g->accurate}) EnableWindow(h, !busy);
+    if (!busy) EnableWindow(g->res, !g->s.fullscreen);
+    EnableWindow(g->start, !busy && g->valid);
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void start_unpack() {
+    g->unpack_error.clear();
+    g->unpack_permille = 0;
+    g->cancel = false;
+    set_busy(true);
+    HWND hwnd = g->hwnd;
+    std::wstring apk_path = g->s.game_dir, data_dir = g->data_dir;
+    std::atomic<bool>* cancel = &g->cancel;
+    std::wstring* out_dir = &g->unpacked_dir;
+    std::wstring* out_err = &g->unpack_error;
+    g->unpacker = std::thread([=] {
+        int last = -1;
+        std::string err;
+        bool ok = apk::unpack(apk_path, data_dir, *out_dir, err, [&](u64 done, u64 total) {
+            int pm = total ? static_cast<int>(done * 1000 / total) : 0;
+            if (pm != last) PostMessageW(hwnd, WmUnpackProgress, static_cast<WPARAM>(last = pm), 0);
+            return !cancel->load();
+        });
+        if (!ok) *out_err = widen(err);
+        PostMessageW(hwnd, WmUnpackDone, ok, 0);
+    });
+}
+
+void start_game() {
+    g->s.resolution = ComboBox_GetCurSel(g->res);
+    g->s.fps = ComboBox_GetCurSel(g->fps);
+    g->s.fullscreen = Button_GetCheck(g->full) == BST_CHECKED;
+    g->s.vsync = Button_GetCheck(g->vsync) == BST_CHECKED;
+    g->s.accurate = Button_GetCheck(g->accurate) == BST_CHECKED;
+    if (g->src.is_apk && g->unpacked_dir.empty()) {
+        start_unpack();  // finishes with WmUnpackDone
+        return;
+    }
+    g->started = true;
+    DestroyWindow(g->hwnd);
 }
 
 LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -683,17 +833,39 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             update_state();
             break;
         case IdStart:
-            if (!g->valid) break;
-            g->s.resolution = ComboBox_GetCurSel(g->res);
-            g->s.fps = ComboBox_GetCurSel(g->fps);
-            g->s.fullscreen = Button_GetCheck(g->full) == BST_CHECKED;
-            g->s.vsync = Button_GetCheck(g->vsync) == BST_CHECKED;
-            g->s.accurate = Button_GetCheck(g->accurate) == BST_CHECKED;
-            g->started = true;
-            DestroyWindow(h);
+            if (!g->valid || g->unpacking) break;
+            start_game();
             break;
         }
         return 0;
+    case WmUnpackProgress:
+        g->unpack_permille = static_cast<int>(wp);
+        {
+            RECT r{0, S(258), S(kClientW), S(286)};
+            InvalidateRect(h, &r, FALSE);
+        }
+        return 0;
+    case WmUnpackDone:
+        if (g->unpacker.joinable()) g->unpacker.join();
+        set_busy(false);
+        if (g->cancel) {  // window was closed while unpacking
+            DestroyWindow(h);
+            return 0;
+        }
+        if (wp) {
+            g->src.unpacked = true;
+            start_game();
+        } else {
+            g->unpacked_dir.clear();
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (g->unpacking) {  // stop the worker first; WmUnpackDone then closes the window
+            g->cancel = true;
+            return 0;
+        }
+        break;
     case WM_DPICHANGED: {
         g->dpi = HIWORD(wp);
         const RECT* r = reinterpret_cast<RECT*>(lp);
@@ -736,6 +908,22 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
                 st.s.game_dir = dir + sub;
                 break;
             }
+        if (st.s.game_dir.empty()) {  // ...or an APK next to it
+            WIN32_FIND_DATAW fd;
+            HANDLE fh = FindFirstFileW((dir + L"\\*.apk").c_str(), &fd);
+            if (fh != INVALID_HANDLE_VALUE) {
+                do {
+                    apk::Info info;
+                    std::string err;
+                    std::wstring p = dir + L"\\" + fd.cFileName;
+                    if (apk::check(p, info, err)) {
+                        st.s.game_dir = p;
+                        break;
+                    }
+                } while (FindNextFileW(fh, &fd));
+                FindClose(fh);
+            }
+        }
     }
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -771,7 +959,7 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
     Button_SetCheck(st.full, st.s.fullscreen ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(st.vsync, st.s.vsync ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(st.accurate, st.s.accurate ? BST_CHECKED : BST_UNCHECKED);
-    Edit_SetCueBannerText(st.edit, L"C:\\Games\\Angry-Birds-Reloaded");
+    Edit_SetCueBannerText(st.edit, L"C:\\Games\\Angry-Birds-Reloaded.apk");
     layout();
     apply_theme();
     SetWindowTextW(st.edit, st.s.game_dir.c_str());  // triggers update_state()
@@ -800,7 +988,7 @@ bool run(const std::string& data_dir, std::vector<std::string>& args) {
     if (started) {
         const Settings& s = st.s;
         save_settings(ini_path(st.data_dir), s);
-        args = {"--game-dir", narrow_w(s.game_dir.c_str())};
+        args = {"--game-dir", narrow_w(st.unpacked_dir.empty() ? s.game_dir : st.unpacked_dir)};
         args.push_back("--width");
         args.push_back(std::to_string(kResolutions[s.resolution].w));
         args.push_back("--height");

@@ -1,14 +1,28 @@
 # Converts a PNG into a multi-resolution Windows .ico (PNG-compressed entries).
-# Used by CMakeLists.txt to turn the game's own launcher icon (from the user's
-# extracted APK) into the executable's icon at build time; the icon is never committed.
+# Used by CMakeLists.txt to turn the game's own launcher icon (from the user's APK or
+# extracted APK folder) into the executable's icon at build time; the icon is never committed.
 param(
-    [Parameter(Mandatory = $true)][string]$Png,
+    [string]$Png = "",
+    [string]$Apk = "",   # read res/mipmap-xxxhdpi-v4/app_icon.png from this APK instead of -Png
     [Parameter(Mandatory = $true)][string]$Out
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
-$src = [System.Drawing.Image]::FromFile($Png)
+if ($Apk) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Apk)
+    try {
+        $entry = $zip.GetEntry("res/mipmap-xxxhdpi-v4/app_icon.png")
+        if (-not $entry) { throw "res/mipmap-xxxhdpi-v4/app_icon.png not found in $Apk" }
+        $buf = New-Object System.IO.MemoryStream
+        $es = $entry.Open(); $es.CopyTo($buf); $es.Dispose()
+    } finally { $zip.Dispose() }
+    $buf.Position = 0
+    $src = [System.Drawing.Image]::FromStream($buf)
+} else {
+    $src = [System.Drawing.Image]::FromFile($Png)
+}
 $sizes = 16, 20, 24, 32, 40, 48, 64, 96, 128, 256
 $entries = @()
 foreach ($s in $sizes) {

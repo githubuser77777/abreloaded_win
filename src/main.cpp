@@ -1,6 +1,7 @@
 // Entry point: loads the Android ARM64 libraries of Angry Birds Reloaded from the
-// user's extracted APK and drives the Unity player lifecycle under dynarmic.
+// user's APK (or extracted APK folder) and drives the Unity player lifecycle under dynarmic.
 #include "android.h"
+#include "apk.h"
 #include "bionic.h"
 #include "cpu.h"
 #include "elf.h"
@@ -37,6 +38,7 @@ bool run(const std::string& data_dir, std::vector<std::string>& args);
 extern std::string g_icall_filter;
 std::vector<elf::Module*>& loaded_modules();
 std::wstring widen(const std::string& s);
+std::string narrow_w(const std::wstring& w);
 s64 clock_now_ns(int clock);
 }  // namespace abr
 
@@ -143,7 +145,7 @@ bool parse_args(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
-        if (a == "--game-dir") o.game_dir = next();
+        if (a == "--game-dir" || a == "--apk") o.game_dir = next();
         else if (a == "--data-dir") o.data_dir = next();
         else if (a.rfind("--trace=", 0) == 0) trace_enable(a.substr(8));
         else if (a.rfind("--stop-after=", 0) == 0) o.stop_after = a.substr(13);
@@ -198,6 +200,14 @@ bool parse_args(int argc, char** argv, Options& o) {
             std::printf("abreloaded_win %s\n", ABR_VERSION);
             std::exit(0);
         }
+        else if (a == "--licenses") {
+            // Embedded by CMakeLists.txt (resource 100): this project's and all bundled libraries' licenses.
+            HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(100), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+            HGLOBAL h = r ? LoadResource(nullptr, r) : nullptr;
+            if (!h) return false;
+            std::fwrite(LockResource(h), 1, SizeofResource(nullptr, r), stdout);
+            std::exit(0);
+        }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return false;
@@ -208,7 +218,8 @@ bool parse_args(int argc, char** argv, Options& o) {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: abreloaded_win --game-dir <extracted APK folder> [options]\n"
+                 "usage: abreloaded_win --game-dir <game .apk or extracted APK folder> [options]\n"
+                 "  --apk <file.apk>       same as --game-dir (the APK is unpacked once into the data dir)\n"
                  "  --data-dir <dir>       writable data (default %%LOCALAPPDATA%%\\abreloaded_win)\n"
                  "  --width N --height N   window size (default 1280x720)\n"
                  "  --fullscreen           borderless fullscreen\n"
@@ -227,7 +238,8 @@ void usage() {
                  "  --no-vsync             present immediately instead of waiting for the monitor's refresh\n"
                  "  --cpu-accurate         disable the JIT's unsafe floating-point/monitor optimizations\n"
                  "  --profile[=SECONDS]    log a sampling profile of guest threads every SECONDS (default 10)\n"
-                 "  --dump-after=SECONDS   log every guest thread's location after SECONDS, then exit\n");
+                 "  --dump-after=SECONDS   log every guest thread's location after SECONDS, then exit\n"
+                 "  --version | --licenses print the version | the licenses of this program and its libraries\n");
 }
 
 elf::Module* load_module(const std::string& lib_dir, const std::string& name, bool required) {
@@ -635,6 +647,24 @@ int main(int argc, char** argv) {
     _set_invalid_parameter_handler(&on_invalid_parameter);
     logf("[boot] abreloaded_win %s: game dir %s, data dir %s\n", ABR_VERSION, opt.game_dir.c_str(), opt.data_dir.c_str());
 
+    if (apk::is_apk_path(widen(opt.game_dir))) {
+        // Unpacked once into the data dir and reused while the APK is unchanged (see apk.cpp).
+        std::wstring dir;
+        std::string err;
+        const std::wstring apk_path = widen(opt.game_dir), data_dir = widen(opt.data_dir);
+        const bool fresh = !apk::is_unpacked(data_dir, apk_path);
+        if (fresh) std::fprintf(stderr, "Unpacking %s (first start only)...\n", opt.game_dir.c_str());
+        int last = -1;
+        if (!apk::unpack(apk_path, data_dir, dir, err, [&](u64 done, u64 total) {
+                int pct = total ? static_cast<int>(done * 100 / total) : 0;
+                if (pct / 10 != last / 10) std::fprintf(stderr, "  %d%%\n", pct);
+                last = pct;
+                return true;
+            }))
+            fatal("cannot use %s: %s", opt.game_dir.c_str(), err.c_str());
+        opt.game_dir = narrow_w(dir);
+        logf("[boot] APK %s at %s\n", fresh ? "unpacked" : "already unpacked", opt.game_dir.c_str());
+    }
     const std::string lib_dir = opt.game_dir + "\\lib\\arm64-v8a";
     if (!file_exists(opt.game_dir + "\\assets\\bin\\Data\\data.unity3d"))
         fatal("%s does not look like an extracted Angry Birds Reloaded APK (assets\\bin\\Data\\data.unity3d missing)",

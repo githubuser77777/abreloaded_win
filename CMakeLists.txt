@@ -4,7 +4,7 @@
 # user's own extracted APK under the dynarmic A64 JIT. Nothing from the game is
 # built or bundled here. See README.md.
 cmake_minimum_required(VERSION 3.25)
-project(abreloaded_win VERSION 1.0.1 LANGUAGES C CXX)
+project(abreloaded_win VERSION 1.0.2 LANGUAGES C CXX)
 
 # Release builds link the C/C++ runtime statically so the exe runs without the Visual C++
 # redistributable. Applied to every fetched dependency too (CMP0091 forced on for them).
@@ -190,18 +190,25 @@ if(MSVC)
 endif()
 
 # ---- executable icon ---------------------------------------------------------------
-# Taken from the user's own extracted APK at build time (-DABR_GAME_DIR=..., which
-# build.ps1 fills in from -GameDir or the launcher's saved game folder). The generated
-# .ico lives in the build directory only; without a game folder the exe has no icon.
-set(ABR_GAME_DIR "" CACHE PATH "Extracted Angry Birds Reloaded APK folder (source of the exe icon)")
+# Taken from the user's own game at build time (-DABR_GAME_DIR=<extracted folder or .apk>,
+# which build.ps1 fills in from -GameDir or the launcher's saved game). The generated
+# .ico lives in the build directory only; without the game files the exe has no icon.
+set(ABR_GAME_DIR "" CACHE PATH "Angry Birds Reloaded .apk or extracted APK folder (source of the exe icon)")
 set(_abr_icon_png "${ABR_GAME_DIR}/res/mipmap-xxxhdpi-v4/app_icon.png")
-if(MSVC AND ABR_GAME_DIR AND EXISTS "${_abr_icon_png}")
+set(_abr_icon_args -Png "${_abr_icon_png}")
+if(ABR_GAME_DIR MATCHES "\\.[aA][pP][kK]$" AND NOT IS_DIRECTORY "${ABR_GAME_DIR}")
+  set(_abr_icon_png "${ABR_GAME_DIR}")
+  set(_abr_icon_args -Apk "${ABR_GAME_DIR}")
+endif()
+if(MSVC)
   enable_language(RC)
+endif()
+if(MSVC AND ABR_GAME_DIR AND EXISTS "${_abr_icon_png}")
   set(_abr_ico "${CMAKE_BINARY_DIR}/app_icon/app_icon.ico")
   set(_abr_rc "${CMAKE_BINARY_DIR}/app_icon/app_icon.rc")
   add_custom_command(OUTPUT "${_abr_ico}"
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_icon.ps1"
-            -Png "${_abr_icon_png}" -Out "${_abr_ico}"
+            ${_abr_icon_args} -Out "${_abr_ico}"
     DEPENDS "${_abr_icon_png}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_icon.ps1"
     COMMENT "Generating the executable icon from the game's app_icon.png")
   file(WRITE "${_abr_rc}" "1 ICON \"app_icon.ico\"\n")
@@ -209,5 +216,49 @@ if(MSVC AND ABR_GAME_DIR AND EXISTS "${_abr_icon_png}")
   target_sources(abreloaded_win PRIVATE "${_abr_rc}")
   message(STATUS "Executable icon: ${_abr_icon_png}")
 else()
-  message(STATUS "Executable icon: none (set ABR_GAME_DIR to an extracted APK folder)")
+  message(STATUS "Executable icon: none (set ABR_GAME_DIR to the game .apk or an extracted APK folder)")
+endif()
+
+# ---- license texts ------------------------------------------------------------------
+# The project's and every statically linked library's license, embedded so the single-file
+# release carries them (printed by --licenses).
+if(MSVC)
+  set(_abr_lic_files
+    "abreloaded_win|${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    "Third-party notices|${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+    "dynarmic|${dynarmic_SOURCE_DIR}/LICENSE.txt"
+    "fmt|${dynarmic_SOURCE_DIR}/externals/fmt/LICENSE"
+    "mcl|${dynarmic_SOURCE_DIR}/externals/mcl/LICENSE"
+    "robin-map|${dynarmic_SOURCE_DIR}/externals/robin-map/LICENSE"
+    "xbyak|${dynarmic_SOURCE_DIR}/externals/xbyak/COPYRIGHT"
+    "Zydis|${dynarmic_SOURCE_DIR}/externals/zydis/LICENSE"
+    "Zycore|${dynarmic_SOURCE_DIR}/externals/zycore/LICENSE"
+    "SDL2|${sdl2_SOURCE_DIR}/LICENSE.txt"
+    "zlib|${zlib_SOURCE_DIR}/LICENSE"
+    "astc-encoder|${astcenc_SOURCE_DIR}/LICENSE.txt"
+    "LZ4|${lz4_SOURCE_DIR}/lib/LICENSE"
+    "Boost|${boost_headers_SOURCE_DIR}/LICENSE_1_0.txt"
+    "Vulkan-Headers|${vulkan_headers_SOURCE_DIR}/LICENSE.md")
+  set(_abr_lic_text "")
+  set(_abr_lic_deps "")
+  foreach(_entry IN LISTS _abr_lic_files)
+    string(REPLACE "|" ";" _parts "${_entry}")
+    list(GET _parts 0 _title)
+    list(GET _parts 1 _file)
+    if(NOT EXISTS "${_file}")
+      message(FATAL_ERROR "license file not found: ${_file}")
+    endif()
+    file(READ "${_file}" _txt)
+    string(APPEND _abr_lic_text "==============================================================================\n"
+                                "${_title}\n"
+                                "==============================================================================\n\n${_txt}\n\n")
+    list(APPEND _abr_lic_deps "${_file}")
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_abr_lic_deps})
+  file(WRITE "${CMAKE_BINARY_DIR}/licenses/licenses.txt.in" "${_abr_lic_text}")
+  configure_file("${CMAKE_BINARY_DIR}/licenses/licenses.txt.in" "${CMAKE_BINARY_DIR}/licenses/licenses.txt" COPYONLY)
+  file(WRITE "${CMAKE_BINARY_DIR}/licenses/licenses.rc" "100 RCDATA \"licenses.txt\"\n")
+  set_source_files_properties("${CMAKE_BINARY_DIR}/licenses/licenses.rc" PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/licenses/licenses.txt")
+  target_sources(abreloaded_win PRIVATE "${CMAKE_BINARY_DIR}/licenses/licenses.rc")
 endif()
